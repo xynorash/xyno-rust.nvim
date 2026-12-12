@@ -63,7 +63,8 @@ jobs:
 
   # The trust gate compares paths, and Windows spells one path many ways: its path specs run on Windows
   # itself (drive letters, backslashes, case-insensitive and case-sensitive directories, junctions, 8.3
-  # names, a UNC share). No tree-sitter parser or rust-analyzer is needed for them, only cargo.
+  # names, a UNC share). Run configurations have their write of .xynovim/run.toml covered in trust_paths; no
+  # tree-sitter parser is needed.
   trust-windows:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -86,10 +87,13 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'nvim')
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP 'nvim\nvim-win64\bin')
 
+      - name: Add rust-analyzer
+        run: rustup component add rust-analyzer
+
       - name: Trust and path specs
         run: |
           $failed = @()
-          foreach ($spec in 'pathid', 'trust_paths', 'trust', 'trust_fingerprint', 'trust_prompt', 'run-configs', 'shared-run-configs') {
+          foreach ($spec in 'pathid', 'trust_paths', 'trust', 'trust_fingerprint', 'trust_prompt', 'shared-run-configs') {
             Write-Host "== $spec"
             nvim -l tests/run.lua "tests/${spec}_spec.lua"
             if ($LASTEXITCODE -ne 0) { $failed += $spec }
