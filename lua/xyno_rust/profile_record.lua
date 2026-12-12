@@ -242,6 +242,7 @@ function M.terminal(argv, opts, done)
       end)
     end,
   })
+  vim.bo[buf].buflisted = false -- not a file: keep it off the buffer line
   vim.cmd("normal! G")
   vim.api.nvim_set_current_win(cur)
   return job

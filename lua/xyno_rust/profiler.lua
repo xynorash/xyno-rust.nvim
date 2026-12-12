@@ -518,7 +518,7 @@ function M.render(profile, opts)
     meta[#lines] = m or {}
   end
   local function time(count)
-    local t = M.time(profile, count)
+    local t = count > 0 and M.time(profile, count) or ""
     return t == "" and "" or ("  " .. t)
   end
   local head = ("Profile: %s   %d samples   (%s)"):format(
@@ -527,7 +527,7 @@ function M.render(profile, opts)
     profile.kind == "perf" and "perf script" or "collapsed stacks"
   )
   add(head .. time(profile.tree.total))
-  add("<CR> fold/jump  o jump  i callers  f flame  H heat  I inlines  E/C all  t hot  R again  q close")
+  add("<CR> fold/jump o jump i callers f flame H heat I inline R again q close")
   add("")
   local function func(name)
     local f = profile.funcs[name]
