@@ -184,3 +184,101 @@ describe(":RustProfile record", function()
     H.match(why, "sudo sysctl kernel.perf_event_paranoid=2", true)
   end)
 end)
+
+describe(":RustProfile stop, and the view afterwards", function()
+  local Rec = require("xyno_rust.profile_record")
+  local trust = require("xyno_rust.trust")
+
+  local function views()
+    local n = 0
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local ft = vim.bo[vim.api.nvim_win_get_buf(w)].filetype
+      n = n + ((ft == "xyno-profile" or ft == "xyno-flame") and 1 or 0)
+    end
+    return n
+  end
+
+  it("stops a program that never ends and shows what was sampled; R records into the same window", function()
+    need_perf()
+    pcall(vim.cmd, "silent! only")
+    local dir = H.fixture("hotpath")
+    vim.fn.writefile({
+      "mod work;",
+      "",
+      "fn main() {",
+      "    let mut acc = 0u64;",
+      "    let mut i = 0u64;",
+      "    loop {",
+      "        acc = acc.wrapping_add(work::spin(i) + work::fib(3));",
+      "        i += 1;",
+      "        if i % 1000 == 0 {",
+      '            println!("round {i} {acc}");',
+      "        }",
+      "    }",
+      "}",
+    }, dir .. "/src/main.rs")
+    vim.cmd("cd " .. vim.fn.fnameescape(dir))
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/main.rs"))
+    trust.trust(vim.uv.fs_realpath(dir))
+    local result
+    Rec.on_done = function(profile, err)
+      result = { profile = profile, err = err }
+    end
+    local function run_and_stop(start)
+      result = nil
+      start()
+      H.wait_for(function()
+        local r = Rec.running
+        local st = r and vim.uv.fs_stat(r.data)
+        return st and st.size > 4096
+      end, 300000, "recording under way")
+      vim.cmd("RustProfile stop")
+      H.wait_for(function()
+        return result
+      end, 120000, "stopped and read")
+      H.is_nil(result.err)
+      H.ok(result.profile.funcs["hotpath::work::spin"], vim.inspect(vim.tbl_keys(result.profile.funcs)))
+      return result.profile
+    end
+    local p = run_and_stop(function()
+      vim.cmd("RustProfile record hotpath")
+    end)
+    H.ok(p.mtime and p.mtime > 0, "the profile knows its age")
+    Rec.on_done = nil
+    -- show twice, as two recordings do: one view window
+    local P2 = require("xyno_rust.profiler")
+    P2.show(p, "one")
+    P2.show(p, "two")
+    H.eq(1, views())
+    -- a source file changed after the profile says so next to its heat
+    local Heat = require("xyno_rust.profile_heat")
+    p.mtime = p.mtime - 3600
+    Heat.show(p)
+    local src = vim.fn.bufnr(vim.uv.fs_realpath(dir) .. "/src/main.rs")
+    local marks = vim.api.nvim_buf_get_extmarks(src, Heat.ns, 0, -1, { details = true })
+    H.match(marks[1][4].virt_text[1][1], "changed since the profile", true)
+    Heat.clear()
+  end)
+
+  it("stop during the build ends the recording without a build error", function()
+    need_perf()
+    local dir = H.fixture("hotpath")
+    vim.cmd("cd " .. vim.fn.fnameescape(dir))
+    trust.trust(vim.uv.fs_realpath(dir))
+    local result
+    Rec.on_done = function(profile, err)
+      result = { profile = profile, err = err }
+    end
+    vim.cmd("RustProfile record hotpath")
+    H.wait_for(function()
+      return Rec.running and Rec.running.job
+    end, 60000, "build started")
+    vim.cmd("RustProfile stop")
+    H.wait_for(function()
+      return result
+    end, 120000, "ended")
+    Rec.on_done = nil
+    H.eq("recording stopped during the build", result.err)
+    H.is_nil(Rec.running)
+  end)
+end)

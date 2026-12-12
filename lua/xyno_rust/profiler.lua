@@ -744,9 +744,26 @@ function M.show(profile, title)
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "xyno-profile"
   vim.api.nvim_buf_set_name(buf, "xyno-profile://" .. (title or "profile") .. "#" .. buf)
-  vim.cmd("botright vsplit")
-  local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
+  -- one view per tab: a new recording takes the old view's place
+  local win
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local ft = vim.bo[vim.api.nvim_win_get_buf(w)].filetype
+    if ft == "xyno-profile" or ft == "xyno-flame" then
+      win = w
+      break
+    end
+  end
+  if win then
+    local old = vim.api.nvim_win_get_buf(win)
+    vim.api.nvim_set_current_win(win)
+    vim.api.nvim_win_set_buf(win, buf)
+    pcall(vim.api.nvim_buf_delete, old, { force = true })
+    vim.wo[win][0].winbar = ""
+  else
+    vim.cmd("botright vsplit")
+    win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(win, buf)
+  end
   vim.api.nvim_win_set_width(win, math.min(math.max(80, math.floor(vim.o.columns * 0.45)), vim.o.columns - 20))
   vim.wo[win][0].wrap = false
   vim.wo[win][0].number = false
@@ -755,6 +772,7 @@ function M.show(profile, title)
   vim.wo[win][0].statuscolumn = ""
   vim.wo[win][0].cursorline = true
   vim.api.nvim_create_autocmd("WinClosed", {
+    group = vim.api.nvim_create_augroup("xyno_profile_view_" .. win, { clear = true }),
     pattern = tostring(win),
     once = true,
     callback = function()
@@ -930,6 +948,7 @@ function M.open_file(path, cb, opts)
     local function slice()
       if parser:step(M.BUDGET_NS) then
         local profile = M.finish(parser, { root = opts.root or M.root_of(path) })
+        profile.mtime = st.mtime.sec -- to tell when a source file is newer than what was measured
         if profile.tree.total == 0 then
           local msg = title .. " holds no samples"
           if cb then

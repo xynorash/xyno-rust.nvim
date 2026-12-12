@@ -168,7 +168,8 @@ function M.apply(edit, enc, opts)
       txn.ops[#txn.ops + 1] = rec
     else
       local path = before_renames(path_of(c.uri), ops_so_far)
-      local buf = vim.fn.bufadd(path)
+      -- the same lookup Neovim applies with, unless the uri names what a rename op will only create
+      local buf = path == path_of(c.uri) and vim.uri_to_bufnr(c.uri) or vim.fn.bufadd(path)
       local e = by_buf[buf]
       if not e then
         local loaded = vim.api.nvim_buf_is_loaded(buf)
@@ -181,7 +182,6 @@ function M.apply(edit, enc, opts)
           before_lines = lines_of(buf),
           before_seq = (seq(buf)),
           was_modified = vim.bo[buf].modified,
-          was_listed = loaded and vim.bo[buf].buflisted or false,
           was_loaded = loaded,
           hunks = {},
         }
@@ -333,7 +333,8 @@ local function move_entry(e, forward)
     local _
     _, lost = by_hunks(e, forward)
   end
-  if e.saved and not modified then
+  -- the buffer matched its file (written by the apply, or since by the user or an auto-save): keep it so
+  if not modified and vim.bo[e.buf].modified and vim.bo[e.buf].buftype == "" then
     write(e.buf)
   end
   return how, lost

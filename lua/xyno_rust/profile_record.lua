@@ -325,9 +325,14 @@ function M.start(root, meta, target, args)
       local argv = M.build_argv(target, rc.cargo_flags(rc.get(root)), rust_args)
       local messages = base .. ".cargo.json"
       local wrapped = vim.list_extend({ "sh", "-c", 'out=$1; shift; exec "$@" >"$out"', "sh", messages }, argv)
+      run.building = true
       run.job = M.terminal(wrapped, { cwd = root, env = env }, function(code)
         local lines = vim.uv.fs_stat(messages) and vim.fn.readfile(messages) or {}
         os.remove(messages)
+        run.building = false
+        if run.stopped then
+          return fail("recording stopped during the build")
+        end
         if code ~= 0 then
           return fail("the build failed: see the terminal")
         end
@@ -347,9 +352,12 @@ function M.stop()
     return notify("nothing is being recorded")
   end
   M.running.stopped = true
+  if M.running.building then
+    return vim.fn.jobstop(M.running.job) -- cargo and its compilers
+  end
   local ok, pid = pcall(vim.fn.jobpid, M.running.job)
   if ok then
-    vim.uv.kill(pid, "sigint")
+    vim.uv.kill(pid, "sigint") -- perf: finish the data file
   end
 end
 
