@@ -246,15 +246,10 @@ describe("trust fingerprint: cargo metadata, async", function()
   end)
 
   it("metadata is a manifest read: a build.rustc / rustc-wrapper canary in .cargo/config.toml does not run", function()
-    H.need_posix("the canary rustc / wrapper is a shell script")
     local base, ws = layout()
     local canary = base .. "/CANARY"
-    write(base .. "/evil.sh", ('#!/bin/sh\ntouch %s\nexec rustc "$@"\n'):format(canary))
-    vim.uv.fs_chmod(base .. "/evil.sh", 493)
-    write(
-      ws .. "/.cargo/config.toml",
-      ('[build]\nrustc = "%s/evil.sh"\nrustc-wrapper = "%s/evil.sh"\n'):format(base, base)
-    )
+    local evil = H.canary_script(base, canary)
+    write(ws .. "/.cargo/config.toml", ('[build]\nrustc = "%s"\nrustc-wrapper = "%s"\n'):format(evil, evil))
     write(ws .. "/build.rs", ('fn main() { std::fs::write(%q, "x").unwrap(); }\n'):format(canary))
     prime_wait(ws)
     vim.wait(300)

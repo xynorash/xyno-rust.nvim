@@ -63,8 +63,7 @@ jobs:
 
   # The trust gate compares paths, and Windows spells one path many ways: its path specs run on Windows
   # itself (drive letters, backslashes, case-insensitive and case-sensitive directories, junctions, 8.3
-  # names, a UNC share). Run configurations have their write of .xynovim/run.toml covered in trust_paths; no
-  # tree-sitter parser is needed.
+  # names, a UNC share). Run configurations have their write of .xynovim/run.toml covered in trust_paths.
   trust-windows:
     runs-on: windows-latest
     timeout-minutes: 30
@@ -90,7 +89,20 @@ jobs:
       - name: Add rust-analyzer
         run: rustup component add rust-analyzer
 
+      - name: Build the tree-sitter yaml parser (pinned commit, for the :ActJob gate)
+        run: |
+          $d = Join-Path $env:RUNNER_TEMP 'ts-yaml'
+          git init -q $d
+          git -C $d fetch -q --depth 1 https://github.com/tree-sitter-grammars/tree-sitter-yaml $env:TS_YAML_SHA
+          git -C $d checkout -q FETCH_HEAD
+          $out = Join-Path $env:RUNNER_TEMP 'ts\parser'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          gcc -shared -O2 -I "$d\src" "$d\src\parser.c" "$d\src\scanner.c" -o (Join-Path $out 'yaml.so')
+          if ($LASTEXITCODE -ne 0) { throw 'the yaml parser did not build' }
+
       - name: Trust and path specs
+        env:
+          XYNO_TEST_RTP: ${{ runner.temp }}\ts
         run: |
           $failed = @()
           foreach ($spec in 'pathid', 'trust_paths', 'trust', 'trust_fingerprint', 'trust_prompt', 'shared-run-configs') {

@@ -527,18 +527,10 @@ describe("reading cargo metadata of an unknown workspace executes nothing of it"
   --- A workspace whose build.rs, .cargo/config.toml (rustc, wrappers) and rust-toolchain-free manifest
   --- would each leave a canary file if cargo ran them.
   local function booby_trapped()
-    H.need_posix("the canary rustc / wrapper is a shell script")
     local dir = H.tmpdir()
     local canary = dir .. "-canary"
     vim.fn.mkdir(canary, "p")
-    local script = canary .. "/run.sh"
-    write(
-      script,
-      ('#!/bin/sh\necho "$0 $*" >> %s/executed\ncase "$1" in -*) exec rustc "$@" ;; *) exec "$@" ;; esac\n'):format(
-        canary
-      )
-    )
-    vim.uv.fs_chmod(script, 493)
+    local script = H.canary_script(canary, canary .. "/executed")
     write(dir .. "/Cargo.toml", '[package]\nname = "trap"\nversion = "0.1.0"\nedition = "2021"\nbuild = "build.rs"\n')
     write(dir .. "/src/main.rs", "fn main() {}\n")
     write(dir .. "/build.rs", ('fn main() { std::fs::write("%s/build-rs-ran", "x").unwrap(); }\n'):format(canary))
