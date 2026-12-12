@@ -47,7 +47,7 @@ M.defaults = {
     actions = true, -- xyno_rust.action_menu: :RustActions, :RustRefactor (diff preview), :RustFixAll
     profile = true, -- xyno_rust.profiler: :RustProfile (in-editor hot functions / call tree)
     tokio = true, -- xyno_rust.tokio: :TokioConsole (project check, launch), the async debugging hint
-    rename = true, -- xyno_rust.rename_preview: :RustRename (per-file diff preview before applying)
+    rename = true, -- xyno_rust.rename_preview: :RustRename (per-edit preview, one undo across files), :RustRenameUndo
     lens = true, -- xyno_rust.lens_click: a mouse click on a rust-analyzer code lens (Run / Debug) runs it
     trust = true, -- xyno_rust.trust: :RustTrust (the trust API works without it; this only defines the command)
   },
@@ -205,7 +205,13 @@ function M.setup(opts)
   if m.rename and opts.commands then
     vim.api.nvim_create_user_command("RustRename", function(a)
       require("xyno_rust.rename_preview").rename(a.args)
-    end, { nargs = "?", desc = "Rename with a per-file diff preview (untick files, then apply)" })
+    end, { nargs = "?", desc = "Rename with a diff preview (tick edits and file moves, then apply)" })
+    vim.api.nvim_create_user_command("RustRenameUndo", function()
+      require("xyno_rust.rename_txn").undo()
+    end, { desc = "Undo the last previewed rename in all its files" })
+    vim.api.nvim_create_user_command("RustRenameRedo", function()
+      require("xyno_rust.rename_txn").redo()
+    end, { desc = "Redo the rename that was just undone" })
   end
   if m.lens then
     vim.api.nvim_create_autocmd("FileType", {

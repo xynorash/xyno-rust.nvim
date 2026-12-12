@@ -1,0 +1,145 @@
+-- The rename preview applied: per-edit selection, a module rename together with its text edits, and one
+-- undo / redo across every file it touched, the moved file included. No language server: the
+-- WorkspaceEdit is the one rust-analyzer sends for `mod util` -> `mod tools` in rename-lab.
+local H = require("xyno_rust_test.helpers")
+require("xyno_rust").setup()
+local R = require("xyno_rust.rename_preview")
+
+after_each(function()
+  pcall(vim.cmd, "silent! tabonly")
+  pcall(vim.cmd, "silent! only")
+  pcall(vim.cmd, "silent! %bwipeout!")
+end)
+
+local function te(line, s, e, new)
+  return { range = { start = { line = line, character = s }, ["end"] = { line = line, character = e } }, newText = new }
+end
+
+local function crate()
+  local dir = H.fixture("rename-lab")
+  local function uri(rel)
+    return vim.uri_from_fname(dir .. "/" .. rel)
+  end
+  local function doc(rel, edits)
+    return { textDocument = { uri = uri(rel), version = vim.NIL }, edits = edits }
+  end
+  local edit = {
+    documentChanges = {
+      doc("src/lib.rs", { te(0, 8, 12, "tools"), te(3, 4, 8, "tools"), te(3, 21, 25, "tools") }),
+      doc("src/main.rs", { te(1, 31, 35, "tools") }),
+      { kind = "rename", oldUri = uri("src/util.rs"), newUri = uri("src/tools.rs") },
+    },
+  }
+  return dir, edit
+end
+
+local function disk(dir, rel)
+  local p = dir .. "/" .. rel
+  return vim.uv.fs_stat(p) and table.concat(vim.fn.readfile(p), "\n") or nil
+end
+
+local function preview(edit)
+  local got
+  R.preview(edit, "utf-16", "tools", {
+    pick = function(items, popts)
+      got = { items = items, popts = popts }
+    end,
+  })
+  return got
+end
+
+describe("module rename: text edits and the file move", function()
+  it("applies both, not only the file move", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    preview(edit).popts.confirm(nil, nil)
+    H.match(disk(dir, "src/lib.rs"), "pub mod tools;", true)
+    H.match(disk(dir, "src/lib.rs"), "tools::helper() + tools::helper()", true)
+    H.match(disk(dir, "src/main.rs"), "rename_lab::tools::helper()", true)
+    H.is_nil(disk(dir, "src/util.rs"))
+    H.ok(disk(dir, "src/tools.rs"))
+  end)
+
+  it("u in one file undoes every file and the move; <C-r> redoes all of it", function()
+    local dir, edit = crate()
+    local orig_lib, orig_main = disk(dir, "src/lib.rs"), disk(dir, "src/main.rs")
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/util.rs"))
+    local util = vim.api.nvim_get_current_buf()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    preview(edit).popts.confirm(nil, nil)
+    H.eq(vim.uv.fs_realpath(dir) .. "/src/tools.rs", vim.api.nvim_buf_get_name(util))
+    H.feed("u")
+    H.eq(orig_lib, disk(dir, "src/lib.rs"), "lib.rs")
+    H.eq(orig_main, disk(dir, "src/main.rs"), "main.rs, which was never opened")
+    H.ok(disk(dir, "src/util.rs"), "util.rs is back")
+    H.is_nil(disk(dir, "src/tools.rs"))
+    H.eq(vim.uv.fs_realpath(dir) .. "/src/util.rs", vim.api.nvim_buf_get_name(util), "its buffer too")
+    H.feed("<C-r>")
+    H.match(disk(dir, "src/lib.rs"), "pub mod tools;", true)
+    H.match(disk(dir, "src/main.rs"), "tools::helper", true)
+    H.ok(disk(dir, "src/tools.rs"))
+    H.is_nil(disk(dir, "src/util.rs"))
+    -- and once more, from the moved file
+    vim.api.nvim_set_current_buf(util)
+    H.feed("u")
+    H.ok(disk(dir, "src/util.rs"), "u in the moved file (which had no text edit) undoes the rename too")
+  end)
+
+  it("a file edited after the rename keeps its later edit and only loses the renamed places", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/main.rs"))
+    local main = vim.api.nvim_get_current_buf()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    preview(edit).popts.confirm(nil, nil)
+    vim.api.nvim_buf_set_lines(main, 0, 0, false, { "// typed later" })
+    H.feed("u")
+    local text = table.concat(vim.api.nvim_buf_get_lines(main, 0, -1, false), "\n")
+    H.match(text, "// typed later", true)
+    H.match(text, "rename_lab::util::helper()", true)
+    H.match(disk(dir, "src/lib.rs"), "pub mod util;", true)
+  end)
+end)
+
+describe("per-edit ticks", function()
+  it("lists every edit with its place; an unticked edit stays as it was", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    local got = preview(edit)
+    local lib = got.items[1]
+    H.eq("src/lib.rs", lib.text:sub(-10))
+    H.eq(3, #lib.edits)
+    H.eq({ 1, 9 }, { lib.edits[1].lnum, lib.edits[1].col })
+    H.eq({ 4, 22 }, { lib.edits[3].lnum, lib.edits[3].col })
+    lib.edits[3].excluded = true
+    got.popts.confirm(nil, nil)
+    H.match(disk(dir, "src/lib.rs"), "tools::helper() + util::helper()", true)
+  end)
+
+  it("an unticked file move leaves the file where it is", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    local got = preview(edit)
+    for _, i in ipairs(got.items) do
+      if i.ops then
+        i.excluded = true
+      end
+    end
+    got.popts.confirm(nil, nil)
+    H.ok(disk(dir, "src/util.rs"))
+    H.is_nil(disk(dir, "src/tools.rs"))
+    H.match(disk(dir, "src/lib.rs"), "pub mod tools;", true)
+  end)
+
+  it("a file changed since the preview is not edited at stale positions", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    local got = preview(edit)
+    vim.api.nvim_buf_set_lines(0, 0, 0, false, { "// moved everything down" })
+    local n = H.capture_notify()
+    got.popts.confirm(nil, nil)
+    H.eq("// moved everything down", vim.api.nvim_buf_get_lines(0, 0, 1, false)[1])
+    H.eq("pub mod util;", vim.api.nvim_buf_get_lines(0, 1, 2, false)[1])
+    H.ok(disk(dir, "src/util.rs"), "nothing moved either")
+    H.match(n.list[#n.list].msg, "changed since the preview", true)
+  end)
+end)
