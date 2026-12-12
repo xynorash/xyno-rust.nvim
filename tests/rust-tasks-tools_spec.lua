@@ -172,7 +172,8 @@ describe("rust_tasks.setup commands", function()
   local function check(name, nargs, desc)
     local c = H.ok(vim.api.nvim_get_commands({})[name], name .. " is not defined")
     H.eq(nargs, c.nargs, name .. " nargs")
-    H.eq(desc, c.definition, name .. " desc")
+    -- the description of a Lua command: `desc` from Neovim 0.13, `definition` before
+    H.eq(desc, c.desc ~= nil and c.desc ~= "" and c.desc or c.definition, name .. " desc")
   end
 
   it("defines RustTargets, RustTools, ActJob and RustNew with their descs", function()

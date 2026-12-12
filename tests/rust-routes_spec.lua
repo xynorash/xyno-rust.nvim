@@ -37,7 +37,9 @@ describe("rust_routes command", function()
     local cmd = vim.api.nvim_get_commands({})["RustRoutes"]
     H.ok(cmd, "RustRoutes is not defined")
     H.eq("0", cmd.nargs)
-    H.eq("Pick an axum/actix/rocket route in the workspace", cmd.definition)
+    -- the description of a Lua command: `desc` from Neovim 0.13, `definition` before
+    local desc = cmd.desc ~= nil and cmd.desc ~= "" and cmd.desc or cmd.definition
+    H.eq("Pick an axum/actix/rocket route in the workspace", desc)
   end)
 end)
 

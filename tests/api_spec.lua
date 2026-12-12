@@ -64,12 +64,23 @@ describe("api_version", function()
   end)
 end)
 
+--- :checkhealth xyno-rust, finished: Neovim 0.13 runs the checks asynchronously and sets the filetype last.
+local function checkhealth()
+  vim.cmd("checkhealth xyno-rust")
+  H.ok(
+    vim.wait(30000, function()
+      return vim.bo.filetype == "checkhealth"
+    end, 50),
+    "the :checkhealth report did not finish"
+  )
+end
+
 describe(":checkhealth xyno-rust", function()
   it("runs, names every section, and reports the api version", function()
     vim.opt.rtp:prepend(H.repo)
     local dir = H.fixture("basic")
     vim.cmd.cd(vim.fn.fnameescape(dir))
-    vim.cmd("checkhealth xyno-rust")
+    checkhealth()
     local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
     for _, section in ipairs({
       "xyno-rust: plugin",
@@ -90,7 +101,7 @@ describe(":checkhealth xyno-rust", function()
     vim.fn.mkdir(vim.fs.dirname(state_file), "p")
     vim.fn.writefile({ vim.json.encode({ ["/x"] = { features = { "--evil" } } }) }, state_file)
     vim.cmd.cd(vim.fn.fnameescape(H.tmpdir()))
-    vim.cmd("checkhealth xyno-rust")
+    checkhealth()
     local text = table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "\n")
     vim.fn.delete(state_file)
     H.match(text, "invalid values that are ignored: --evil", true)
