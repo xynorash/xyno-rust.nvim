@@ -257,6 +257,7 @@ function M.apply(edit, enc, opts)
       if changed and opts.save ~= false and not e.was_modified and vim.bo[e.buf].buftype == "" then
         e.saved = write(e.buf)
       end
+      e.path = vim.api.nvim_buf_get_name(e.buf) -- where it is after the edit (and its file moves)
       e.after_lines = lines_of(e.buf)
       e.after_seq = seq(e.buf)
       -- a file the user had not opened, now written: keep it out of the buffer list, as it was
@@ -308,7 +309,10 @@ end
 --- places), or nil, lost.
 local function move_entry(e, forward)
   if not vim.api.nvim_buf_is_valid(e.buf) then
-    return nil
+    if e.moved_only or not e.path then
+      return nil
+    end
+    e.buf = vim.fn.bufadd(e.path) -- wiped since: its file still needs taking back
   end
   if not vim.api.nvim_buf_is_loaded(e.buf) then
     vim.fn.bufload(e.buf)

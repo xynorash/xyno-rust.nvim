@@ -91,6 +91,25 @@ describe("a real perf script with source lines", function()
   end)
 end)
 
+describe("a profile file under target/", function()
+  it("finds its sources whatever the current directory is", function()
+    local dir = H.fixture("hotpath")
+    vim.fn.mkdir(dir .. "/target/xyno-profile", "p")
+    local file = dir .. "/target/xyno-profile/x.perf"
+    assert(vim.uv.fs_copyfile(H.fixtures .. "/profiles/hotpath.perf", file))
+    vim.cmd("cd " .. vim.fn.fnameescape(H.tmpdir()))
+    local profile
+    P.open_file(file, function(p, err)
+      H.is_nil(err)
+      profile = p
+    end)
+    H.wait_for(function()
+      return profile
+    end, 10000, "loaded")
+    H.eq(vim.uv.fs_realpath(dir) .. "/src/work.rs", profile.funcs["hotpath::work::spin"].path)
+  end)
+end)
+
 describe("the list view", function()
   local function show()
     local p, dir = load()
