@@ -1,6 +1,5 @@
 -- xyno_rust.trust: the workspace-trust gate for running targets, tools and `act`, its API and :RustTrust.
 -- Also the claim that reading cargo metadata of an unknown workspace executes nothing of it.
--- xyno-os: linux,macos (canary scripts are shell scripts)
 local H = require("xyno_rust_test.helpers")
 H.fake_snacks()
 require("xyno_rust").setup()
@@ -527,6 +526,7 @@ describe("reading cargo metadata of an unknown workspace executes nothing of it"
   --- A workspace whose build.rs, .cargo/config.toml (rustc, wrappers) and rust-toolchain-free manifest
   --- would each leave a canary file if cargo ran them.
   local function booby_trapped()
+    H.need_posix("the canary rustc / wrapper is a shell script")
     local dir = H.tmpdir()
     local canary = dir .. "-canary"
     vim.fn.mkdir(canary, "p")
