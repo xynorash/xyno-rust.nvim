@@ -355,6 +355,8 @@ function M.open(popts, enc)
           if not vim.wo[w].diff then
             vim.api.nvim_win_call(w, function()
               vim.cmd("diffthis")
+              -- the whole file, scrolled to the edit (a collapsed diff hides where one is)
+              vim.wo[w][0].foldenable = false
               vim.wo[w][0].foldcolumn = "0"
               vim.wo[w][0].wrap = false
             end)
