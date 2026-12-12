@@ -94,9 +94,10 @@ No global keymap is set by default. `keymaps = true` maps these, buffer-local in
 | `:RustFixAll` | Apply rust-analyzer's *preferred* quick fixes for the diagnostics of the buffer as one text edit (one undo step): rust-analyzer has no `source.fixAll`. Details below. |
 | `:RustRunLast` / `:RustRunEdit [name]` / `:RustRunDelete name` | Run the previous configuration again / edit or create one / delete one. |
 | `:RustRunShare name` | Copy a personal run configuration into `.xynovim/run.toml` (to commit it). See "Shared run configurations". |
-| `:RustRename [name]` | Rename with a preview: a picker of the files the rename touches, each with its diff; `<Tab>` unticks a file, `<CR>` applies the rest. A module rename lists its file move. |
+| `:RustRename [name]` | Rename with a preview: every file, every single edit and every file move with its own tick box, the current and the resulting file side by side; applying is one undo step across all files. See "Rename preview". |
+| `:RustRenameUndo` / `:RustRenameRedo` | Take the last previewed rename back / again from anywhere (`u` / `<C-r>` do it in the files it touched). |
 | `:RustUsages` | Usages of the symbol under the cursor in the whole workspace, grouped code / imports / tests / docs, with a summary in the title. |
-| `:RustProfile [file]` | In-editor profile view: hot functions and a foldable call tree from `perf script` output, collapsed stacks or `perf.data` (needs `perf`, trust-gated). `<CR>` folds or jumps to the source through workspace symbols. A run configuration with profiler `perf` records and converts. `samply`'s JSON is not read. |
+| `:RustProfile [file]` / `record [target] [-- args]` / `test` / `heat` / `clear` / `stop` | Record a target under Linux `perf` and browse it without leaving the editor. See "Profiling". |
 | `:TokioConsole [check \| address]` | Checks tokio / console-subscriber / `--cfg tokio_unstable` / the init call / the `tokio-console` binary, prints what is missing with the line to add, and launches `tokio-console` when all is there. A debug session in a `#[tokio::main]` file gets a one-time hint. A debugger shows threads, not tokio tasks. |
 | mouse click on a lens | Clicking rust-analyzer's "Run" / "Debug" lens line (virtual line above a function) runs that lens; other clicks are normal. Module `lens`. |
 | `:RustTools` | Pick a workspace tool: timings, bloat, machete, deny, audit, duplicate versions, coverage summary. |
@@ -119,6 +120,10 @@ Every module can be required on its own. `:help xyno-rust-api` has the signature
 | `xyno_rust.fsutil` | `rename(tmp, dest)`, `slash(path)` |
 | `xyno_rust.rust_context` | `root(path?, opts?)`, `root_async(path, cb)`, `warm()`, `get(root)`, `apply(root, ctx?)`, `pick()`, `reset()`, `describe(ctx?)`, `ra_cargo(ctx?)`, `cargo_flags(ctx?)`, `bacon_args(ctx?)`, `canon(path)`, `valid_feature(name)`, `valid_target(triple)`, `sanitize(ctx)` |
 | `xyno_rust.rust_tasks` | `targets()`, `tools()`, `new(name?)`, `act_job()`, `doctests()`, `samply_cmd(build, bin)`, `target_items(root, meta)` |
+| `xyno_rust.rename_preview` | `rename(name?, opts?)`, `preview(edit, enc, name, opts?)`, `items(edit, enc)`, `combine(items)`, `split(edit)`, `apply(edit, enc)` |
+| `xyno_rust.rename_txn` | `apply(edit, enc?, opts?)`, `undo(txn?)`, `redo(txn?)`, `changes(edit)` |
+| `xyno_rust.profiler` | `command(args)`, `open_file(path, cb?, opts?)`, `parse(text, kind?, opts?)`, `show(profile, title?)`, `hot`, `hot_lines`, `callers`, `jump` |
+| `xyno_rust.profile_record` | `command(args)`, `test()`, `stop()`, `again()`, `targets(meta)`, `check()` |
 | `xyno_rust.action_menu` | `open(opts)`, `actions()`, `refactor()`, `fix_all(buf, opts, cb)`, `fix_all_cmd()`, `edit_diff(edit, enc?)`, `plain_edit(edit)`, `strip_snippet(s)`, `sort(list)`, `items(list)`, `apply(action, cb)`, `wait_idle(buf, ms, cb)` |
 | `xyno_rust.run_configs` | `split_args(s)`, `join_args(words)`, `parse_env(s)`, `format_env(env)`, `sanitize(cfg)`, `load(root)`, `save(root, cfg, replace?)`, `delete(root, name)`, `set_last(root, name)`, `build(cfg, ctx_flags, meta?)`, `defaults(meta)`, `run(root, cfg, meta)`, `pick()`, `run_named(name?)`, `edit(root, meta, cfg?)`, `prompt(...)`, `PROFILING_FLAGS`, `file()` |
 | `xyno_rust.rust_routes` | `scan_source(src)`, `collect(root)`, `collect_async(root, cb)`, `clear_cache(root?)`, `pending()`, `pick()`, `config` |
@@ -136,6 +141,18 @@ A context is `{ all = boolean, no_default = boolean, features = string[], target
 `:RustFixAll` applies only quick fixes rust-analyzer marks as preferred (remove an unused import, prefix an unused variable, remove a needless `mut`), never "ignore" or "allow" fixes, and only when the whole edit stays inside the buffer (no command, no file operation). Identical fixes are applied once; overlapping ones wait for the next run. It is one round: after the edit the diagnostics are stale until the next publish, so chaining is running it again.
 
 The reason for the care was measured: a quick-fix request for a stale diagnostic comes back as an edit for the *old* positions (three lines inserted above the code, and the fix deleted two of them). Diagnostics from `cargo check` (`rustc`, `clippy`, bacon-ls) describe the last saved text and do not move while you type, so with unsaved changes only rust-analyzer's own diagnostics are used and the others are reported as skipped ("save and run again"). The command also waits (up to 8 s) for rust-analyzer to be idle, as the statusline component sees it.
+
+## Rename preview
+
+`:RustRename` asks the server for the rename but does not apply it. A tab opens with a tree at the bottom (files, each edit with its line and column, file moves such as a module rename) and above it the file under the cursor now and as it would be, in diff mode (one unified diff below 100 columns). `<Space>` / `<Tab>` / `x` or a click ticks the edit, file or move under the cursor; `a` all or none; `h` `l` `za` fold; `]f` `[f` next / previous file; `<CR>` applies what is ticked; `q` discards. If a file changes between the preview and `<CR>`, nothing is applied.
+
+Applying is one undo step: `u` in any touched (or moved) file takes back every edit and every file move, `<C-r>` does it again. A file you have edited since keeps your edit; only the places the rename changed are put back. Files that had no unsaved changes are written, so disk, moved files and the editor agree (`require("xyno_rust.rename_preview").save = false` leaves them unwritten). The undo step lives in the running session.
+
+## Profiling
+
+`:RustProfile record` builds a binary, example, test target, bench or lib tests with release optimisation, debug info and frame pointers (profile `xyno-profiling`, your own rustflags are kept), runs it under `perf record` in a terminal at the bottom, and opens the result: hot functions and hot source lines (self and total, with CPU time), the call tree, `i` callers of a function, `f` a zoomable flame view, `H` per-line heat in the source buffers, `o` jump to the line. `:RustProfile test` records the `#[test]` under the cursor; `:RustProfile stop` (or `Ctrl-C` in the terminal) ends a long-running program and opens what was recorded. Inlined standard-library and dependency frames count as the line that calls them (`I` shows them). Recordings are kept in `target/xyno-profile/`; `:RustProfile` without argument lists them.
+
+It works with the kernel default `kernel.perf_event_paranoid = 2` (only user space is sampled). Some distributions ship 3 or 4, which forbids `perf` for ordinary users: then the command says to run `sudo sysctl kernel.perf_event_paranoid=2`. Call chains use frame pointers, not DWARF: perf's DWARF unwinder lost the callers in binaries linked by rust-lld (seen with perf 7.3). Recording is Linux only; on other systems `:RustProfile <file>` still opens `perf script` output and collapsed stacks. Heap, off-CPU and kernel profiles are not recorded.
 
 ## Run configurations
 

@@ -141,16 +141,33 @@ nothing. Calling it again replaces the autocommands.
 :RustRunShare {name}    Copy a configuration into .xynovim/run.toml.
 
                                                                   *:RustRename*
-:RustRename [name]      Rename with a per-file diff preview; <Tab> unticks a
-                        file, <CR> applies the rest.
+:RustRename [name]      Rename with a preview tab: every file, edit and file
+                        move with a tick box, the current and the resulting
+                        file side by side. <Space>/<Tab> tick, a all/none,
+                        <CR> apply, q discard. Applying is one undo step
+                        across all files: u / <C-r> in any of them.
+
+                                              *:RustRenameUndo* *:RustRenameRedo*
+:RustRenameUndo         Take the last previewed rename back from anywhere.
+:RustRenameRedo         Apply it again.
 
                                                                   *:RustUsages*
 :RustUsages             Workspace usages grouped code/import/tests/docs.
 
                                                                  *:RustProfile*
-:RustProfile [file]     Hot functions and call tree of a perf script, collapsed
-                        stacks or perf.data. <CR> folds / jumps, E/C expand/
-                        collapse all, t toggles the hot list, q closes.
+:RustProfile [file]     Open a profile (perf script, collapsed stacks,
+                        perf.data), or pick one found under the project.
+:RustProfile record [target] [-- args]
+                        Build with debug info and frame pointers, run under
+                        perf record, show the result. Linux only; works with
+                        kernel.perf_event_paranoid <= 2.
+:RustProfile test       Record the #[test] under the cursor.
+:RustProfile stop       Stop a recording; what was sampled is shown.
+:RustProfile heat|clear Per-line heat in the source buffers on / off.
+
+In the view: <CR> folds / jumps, o jumps to the line, i callers, f flame view,
+H heat, I inlined library frames, E/C expand/collapse all, t hot lists, R
+record again, q close. In the flame view: <CR> zoom, <BS> out, o jump, b back.
 
                                                                 *:TokioConsole*
 :TokioConsole [check]   Check the project for tokio-console and launch it.
