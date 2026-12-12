@@ -45,7 +45,7 @@ M.defaults = {
     restart = true, -- xyno_rust.rust_restart: server supervision
     runs = true, -- xyno_rust.run_configs: :RustRun, :RustRunLast, :RustRunEdit, :RustRunDelete (saved per project)
     actions = true, -- xyno_rust.action_menu: :RustActions, :RustRefactor (diff preview), :RustFixAll
-    profile = true, -- xyno_rust.profiler: :RustProfile (in-editor hot functions / call tree)
+    profile = true, -- xyno_rust.profiler: :RustProfile (record with perf; hot functions, call tree, flame, heat)
     tokio = true, -- xyno_rust.tokio: :TokioConsole (project check, launch), the async debugging hint
     rename = true, -- xyno_rust.rename_preview: :RustRename (per-edit preview, one undo across files), :RustRenameUndo
     lens = true, -- xyno_rust.lens_click: a mouse click on a rust-analyzer code lens (Run / Debug) runs it
@@ -183,13 +183,15 @@ function M.setup(opts)
   end
   -- the four newest modules are not required at startup: only their commands / FileType hook exist until used
   if m.profile and opts.commands then
-    vim.api.nvim_create_user_command(
-      "RustProfile",
-      function(a)
-        require("xyno_rust.profiler").command(a.args)
+    vim.api.nvim_create_user_command("RustProfile", function(a)
+      require("xyno_rust.profiler").command(a.args)
+    end, {
+      nargs = "?",
+      complete = function(lead)
+        return require("xyno_rust.profiler").complete(lead)
       end,
-      { nargs = "?", complete = "file", desc = "In-editor profile view (perf script / collapsed stacks / perf.data)" }
-    )
+      desc = "Profile: record, hot functions, call tree, flame view, per-line heat",
+    })
   end
   if m.tokio and opts.commands then
     vim.api.nvim_create_user_command("TokioConsole", function(a)

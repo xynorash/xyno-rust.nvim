@@ -1,0 +1,186 @@
+-- xyno-timeout: 600
+-- xyno-os: linux (perf)
+-- Recording for real: cargo build, `perf record`, `perf script`, the parsed profile. Needs a perf that an
+-- ordinary user may use (kernel.perf_event_paranoid <= 2); XYNO_REQUIRE_PERF=1 (CI) turns the skip into
+-- a failure.
+local H = require("xyno_rust_test.helpers")
+require("xyno_rust").setup()
+local P = require("xyno_rust.profiler")
+
+local function need_perf()
+  H.need_rust()
+  local ok = vim.fn.executable("perf") == 1
+  if ok then
+    local f = H.tmpdir() .. "/probe.data"
+    ok = vim.system({ "perf", "record", "-N", "-e", "task-clock:u", "-o", f, "--", "true" }):wait(30000).code == 0
+  end
+  if not ok and vim.env.XYNO_REQUIRE_PERF ~= "1" then
+    H.skip_file("perf cannot record here (not installed, or kernel.perf_event_paranoid > 2)")
+  end
+  H.ok(ok, "perf cannot record here although XYNO_REQUIRE_PERF=1")
+end
+
+local function line_of(file, pattern)
+  for i, l in ipairs(vim.fn.readfile(file)) do
+    if l:find(pattern, 1, true) then
+      return i
+    end
+  end
+end
+
+--- What a profile of the hotpath fixture must show.
+local function check(p, dir)
+  H.ok(p.samples > 20, "samples: " .. p.samples)
+  local spin = p.funcs["hotpath::work::spin"]
+  H.ok(spin and spin.self > p.samples / 10, vim.inspect(P.hot(p, 8)))
+  H.ok(p.funcs["hotpath::main"], "the caller of the hot functions is in the stacks: " .. vim.inspect(P.hot(p, 8)))
+  H.ok(p.funcs["hotpath::work::fib"])
+  H.is_nil(p.funcs["<u64>::wrapping_mul"], "inlined std frames count as the line that calls them")
+  local work = vim.uv.fs_realpath(dir .. "/src/work.rs")
+  H.eq(work, spin.path)
+  H.eq(line_of(work, "wrapping_mul"), spin.line)
+  H.ok(p.lines[work][spin.line].self > 0)
+  local main = vim.uv.fs_realpath(dir .. "/src/main.rs")
+  H.ok(p.lines[main][line_of(main, "work::spin(i)")].total > 0, vim.inspect(p.lines[main]))
+  H.ok(p.unit_ns and p.unit_ns > 0, "a clock event gives time")
+end
+
+describe("run configuration with profiler = perf", function()
+  it("its command line records and converts on a default kernel setting", function()
+    need_perf()
+    local R = require("xyno_rust.run_configs")
+    local dir = H.fixture("hotpath")
+    local meta = vim.json.decode(
+      vim
+        .system({ "cargo", "metadata", "--no-deps", "--format-version", "1" }, { cwd = dir, text = true })
+        :wait().stdout
+    )
+    local built = assert(R.build({ name = "p", cmd = "run", bin = "hotpath", profiler = "perf" }, {}, meta))
+    local r = vim.system(built.argv, { cwd = dir, text = true, env = built.env }):wait(300000)
+    H.eq(0, r.code, r.stderr)
+    local script = meta.target_directory .. "/xyno-profile/perf.script"
+    local profile
+    P.open_file(script, function(p, err)
+      H.is_nil(err)
+      profile = p
+    end, { root = dir })
+    H.wait_for(function()
+      return profile
+    end, 30000, "parsed")
+    check(profile, dir)
+  end)
+end)
+
+describe(":RustProfile record", function()
+  local Rec = require("xyno_rust.profile_record")
+  local trust = require("xyno_rust.trust")
+
+  local function workspace()
+    local dir = H.fixture("hotpath")
+    vim.cmd("cd " .. vim.fn.fnameescape(dir))
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/main.rs"))
+    trust.trust(vim.uv.fs_realpath(dir))
+    return dir
+  end
+
+  local function record(cmd)
+    local result
+    Rec.on_done = function(profile, err)
+      result = { profile = profile, err = err }
+    end
+    vim.cmd(cmd)
+    H.wait_for(function()
+      return result
+    end, 400000, "recording of " .. cmd)
+    Rec.on_done = nil
+    H.is_nil(result.err)
+    return result.profile
+  end
+
+  it("builds, runs under perf in a terminal and hands over the parsed profile", function()
+    need_perf()
+    local dir = workspace()
+    local p = record("RustProfile record hotpath")
+    check(p, dir)
+    local found = P.find(dir)
+    H.match(found[1].path, "xyno%-profile/bin%-hotpath%-%d+%-%d+%.perf$")
+    H.is_nil(Rec.running)
+  end)
+
+  it("an untrusted workspace is asked first and nothing is built when refused", function()
+    need_perf()
+    local dir = workspace()
+    trust.revoke(vim.uv.fs_realpath(dir))
+    local asked
+    local orig = trust.require
+    trust.require = function(_, what, cb)
+      asked = what
+      cb(false)
+    end
+    local ran = false
+    local term = Rec.terminal
+    Rec.terminal = function()
+      ran = true
+    end
+    vim.cmd("RustProfile record hotpath")
+    H.wait_for(function()
+      return asked
+    end, 60000, "the question")
+    Rec.terminal = term
+    trust.require = orig
+    H.match(asked, "run bin hotpath under perf", true)
+    H.not_ok(ran)
+    H.is_nil(vim.uv.fs_stat(dir .. "/target"))
+  end)
+
+  it("records the unit test under the cursor", function()
+    need_perf()
+    local dir = workspace()
+    vim.fn.writefile({
+      "#[cfg(test)]",
+      "mod tests {",
+      "    #[test]",
+      "    fn spins_a_lot() {",
+      "        let mut acc = 0u64;",
+      "        for i in 0..3000u64 {",
+      "            acc = acc.wrapping_add(super::spin(i));",
+      "        }",
+      "        assert!(acc != 1);",
+      "    }",
+      "}",
+    }, dir .. "/src/work.rs", "a")
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/work.rs"))
+    vim.fn.search("assert!")
+    H.eq("spins_a_lot", Rec.test_at_cursor(vim.api.nvim_buf_get_lines(0, 0, -1, false), vim.fn.line(".")))
+    local p = record("RustProfile test")
+    H.ok(p.funcs["hotpath::work::spin"], vim.inspect(P.hot(p, 5)))
+    H.ok(p.funcs["hotpath::work::tests::spins_a_lot"], vim.inspect(vim.tbl_keys(p.funcs)))
+  end)
+
+  it("build flags keep the user's rustflags", function()
+    local args, env = Rec.rustflags(H.tmpdir())
+    H.eq({ "--config", 'build.rustflags=["-Cforce-frame-pointers=yes"]' }, args)
+    H.eq({}, env)
+    local d = H.tmpdir()
+    vim.fn.mkdir(d .. "/.cargo", "p")
+    vim.fn.writefile({ "[target.'cfg(unix)']", 'rustflags = ["-Cdebuginfo=1"]' }, d .. "/.cargo/config.toml")
+    args = Rec.rustflags(d)
+    H.eq('target."cfg(all())".rustflags=["-Cforce-frame-pointers=yes"]', args[2])
+    vim.env.RUSTFLAGS = "-Copt-level=1"
+    args, env = Rec.rustflags(d)
+    vim.env.RUSTFLAGS = nil
+    H.eq({}, args)
+    H.eq("-Copt-level=1 -Cforce-frame-pointers=yes", env.RUSTFLAGS)
+  end)
+
+  it("says which sysctl to set when the kernel forbids perf", function()
+    local file = H.tmpdir() .. "/paranoid"
+    vim.fn.writefile({ "4" }, file)
+    local orig = Rec.PARANOID_FILE
+    Rec.PARANOID_FILE = file
+    local ok, why = Rec.check()
+    Rec.PARANOID_FILE = orig
+    H.not_ok(ok)
+    H.match(why, "sudo sysctl kernel.perf_event_paranoid=2", true)
+  end)
+end)

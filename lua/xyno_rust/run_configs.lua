@@ -533,17 +533,33 @@ function M.build(cfg, ctx_flags, meta)
       if vim.fn.has("win32") == 1 then
         return nil, cfg.profiler .. " from a run configuration needs a POSIX shell; use :RustTargets on Windows"
       end
+      local build_env = {}
+      if cfg.profiler == "perf" then
+        -- call chains come from frame pointers (profile_record.lua says why)
+        local rust_args, env = require("xyno_rust.profile_record").rustflags(meta.workspace_root or vim.uv.cwd())
+        vim.list_extend(build, rust_args)
+        build_env = env
+      end
       local bs = table.concat(vim.tbl_map(vim.fn.shellescape, build), " ")
       if cfg.profiler == "perf" then
         -- record, then convert to text next to it: `:RustProfile` shows target/xyno-profile/perf.script
         local dir = meta.target_directory .. "/xyno-profile"
         local d = vim.fn.shellescape(dir)
+        local script = require("xyno_rust.profiler").script_args(dir .. "/perf.data")
+        local fields = table.concat(vim.tbl_map(vim.fn.shellescape, vim.list_slice(script, 5)), " ")
         local line = bs
-          .. (' && mkdir -p %s && perf record -F 999 --call-graph dwarf,16384 -o %s/perf.data -- "$@"'):format(d, d)
-          .. (" && perf script -i %s/perf.data > %s/perf.script && echo 'profile ready: :RustProfile'"):format(d, d)
+          .. (' && mkdir -p %s && perf record -F 999 --call-graph=fp -e task-clock:u --user-callchains -N -o %s/perf.data -- "$@"'):format(
+            d,
+            d
+          )
+          .. (" && perf script -i %s/perf.data > %s/perf.script %s && echo 'profile ready: :RustProfile'"):format(
+            d,
+            d,
+            fields
+          )
         local argv = { "sh", "-c", line, "perf", exe }
         vim.list_extend(argv, prog)
-        return { argv = argv, env = cfg.env, tool = "perf", label = label }
+        return { argv = argv, env = vim.tbl_extend("force", build_env, cfg.env or {}), tool = "perf", label = label }
       end
       local argv = { "sh", "-c", bs .. ' && exec samply record "$@"', "samply", exe }
       vim.list_extend(argv, prog)
