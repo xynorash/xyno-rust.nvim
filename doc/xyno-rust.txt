@@ -216,7 +216,7 @@ No key is set by default. With `keymaps = true`, buffer-local in Rust files:
 
     context       <leader>rF   |:RustContext|
     targets       <leader>rX   |:RustTargets|
-    run_current   <leader>rr   |:RustRunCurrent|
+    run_current   <leader>r.   |:RustRunCurrent|
     tools         <leader>rZ   |:RustTools|
     routes        <leader>rN   |:RustRoutes|
     goto_super    <leader>ru   |xyno_rust.rust_nav|
