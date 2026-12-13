@@ -153,6 +153,8 @@ nothing. Calling it again replaces the autocommands.
 
                                                                   *:RustUsages*
 :RustUsages             Workspace usages grouped code/import/tests/docs.
+                        <a-x> hides or shows tests, <a-o> imports (still
+                        counted, named in the title).
 
                                                                  *:RustProfile*
 :RustProfile [file]     Open a profile (perf script, collapsed stacks,

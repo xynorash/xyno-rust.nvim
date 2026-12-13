@@ -108,6 +108,8 @@ end
 -- ----------------------------------------------------- usages, grouped (project-wide)
 
 M.GROUPS = { "code", "import", "tests", "docs" }
+--- The row of the declaration (`all_usages({ declaration = true })`): listed first, not a usage.
+M.DECLARATION = "decl"
 
 --- Groups that are counted but not listed (`M.toggle_group`): nothing is left out of the count, and the view
 --- says what is hidden. Kept for the session.
@@ -157,7 +159,7 @@ end
 ---@param locs table[] LSP Locations
 ---@param lines_of fun(uri: string): string[]  the lines of a file
 ---@param rel fun(path: string): string
----@param opts? { hide?: table<string, boolean>, encoding?: string }
+---@param opts? { hide?: table<string, boolean>, encoding?: string, declarations?: table[] }
 function M.group_usages(locs, lines_of, rel, opts)
   opts = opts or {}
   local hide = opts.hide or {}
@@ -213,6 +215,25 @@ function M.group_usages(locs, lines_of, rel, opts)
     end
     return a.lnum < b.lnum
   end)
+  for i = #(opts.declarations or {}), 1, -1 do
+    local d = opts.declarations[i]
+    local uri = d.uri or d.targetUri
+    local range = d.targetSelectionRange or d.range
+    local listed = vim.iter(items):any(function(it)
+      return it.uri == uri and it.range.start.line == range.start.line
+    end)
+    if not listed then
+      table.insert(items, 1, {
+        group = M.DECLARATION,
+        path = rel(vim.uri_to_fname(uri)),
+        lnum = range.start.line + 1,
+        col = range.start.character,
+        text = vim.trim(lines_of(uri)[range.start.line + 1] or ""),
+        uri = uri,
+        range = range,
+      })
+    end
+  end
   local shown, hidden = {}, {}
   for _, g in ipairs(M.GROUPS) do
     if counts[g] > 0 then
@@ -236,6 +257,16 @@ function M.request_references(buf, client, cb)
   end, buf)
 end
 
+function M.request_declaration(buf, client, cb)
+  local params = vim.lsp.util.make_position_params(0, client.offset_encoding)
+  client:request("textDocument/definition", params, function(_, res)
+    if type(res) == "table" and not vim.islist(res) then
+      res = { res }
+    end
+    cb(res or {})
+  end, buf)
+end
+
 function M.file_lines(uri)
   local b = vim.uri_to_bufnr(uri)
   if vim.api.nvim_buf_is_loaded(b) then
@@ -247,22 +278,30 @@ end
 
 --- Show the picker for the references `res` of `word`. Called again when a group is hidden or shown from inside
 --- the picker, without asking the server again.
-local function show(res, word, encoding, opts)
+local function show(res, declarations, word, encoding, opts)
   local cwd = vim.fs.normalize(vim.fn.getcwd())
   local function rel(p)
     p = vim.fs.normalize(p)
     return p:sub(1, #cwd + 1) == cwd .. "/" and p:sub(#cwd + 2) or p
   end
-  local items, summary = M.group_usages(res, M.file_lines, rel, { hide = M.hidden, encoding = encoding })
-  if #items == 0 then
+  local function group(hide)
+    return M.group_usages(res, M.file_lines, rel, { hide = hide, encoding = encoding, declarations = declarations })
+  end
+  local items, summary = group(M.hidden)
+  local listed = #items - (items[1] and items[1].group == M.DECLARATION and 1 or 0)
+  if listed == 0 then
     -- everything is in hidden groups: list it anyway, never an empty view
     vim.notify("xyno-rust: every usage is in a hidden group, showing all (" .. summary .. ")", vim.log.levels.INFO)
-    items, summary = M.group_usages(res, M.file_lines, rel, { encoding = encoding })
+    items, summary = group({})
   end
   if opts.jump_single and #res == 1 then
-    local it = items[1]
-    vim.lsp.util.show_document({ uri = it.uri, range = it.range }, encoding, { focus = true })
-    return
+    local it = items[#items]
+    local here = vim.uri_to_fname(it.uri) == vim.api.nvim_buf_get_name(0)
+      and it.lnum == vim.api.nvim_win_get_cursor(0)[1]
+    if not here then
+      vim.lsp.util.show_document({ uri = it.uri, range = it.range }, encoding, { focus = true })
+      return
+    end
   end
   for _, it in ipairs(items) do
     it.file = vim.uri_to_fname(it.uri)
@@ -275,7 +314,7 @@ local function show(res, word, encoding, opts)
       picker:close()
       M.toggle_group(group)
       vim.schedule(function()
-        show(res, word, encoding, vim.tbl_extend("force", opts, { jump_single = false }))
+        show(res, declarations, word, encoding, vim.tbl_extend("force", opts, { jump_single = false }))
       end)
     end
   end
@@ -309,7 +348,8 @@ end
 
 --- :RustUsages - every usage in the workspace, grouped (code / imports / tests / docs), a picker with the
 --- summary in its title; <a-x> / <a-o> in it hide or show tests / imports (counted either way).
---- opts.jump_single: a single usage is jumped to; opts.pick (specs): function(items, picker_opts, summary).
+--- opts.jump_single: a single usage elsewhere is jumped to; opts.declaration: the declaration is listed too (not
+--- counted); opts.pick (specs): function(items, picker_opts, summary).
 function M.all_usages(opts)
   opts = opts or {}
   local buf = vim.api.nvim_get_current_buf()
@@ -326,7 +366,14 @@ function M.all_usages(opts)
           vim.log.levels.INFO
         )
       end
-      show(res, word, client.offset_encoding, opts)
+      if not opts.declaration then
+        return show(res, nil, word, client.offset_encoding, opts)
+      end
+      M.request_declaration(buf, client, function(declarations)
+        vim.schedule(function()
+          show(res, declarations, word, client.offset_encoding, opts)
+        end)
+      end)
     end)
   end)
 end

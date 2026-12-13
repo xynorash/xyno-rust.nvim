@@ -531,3 +531,69 @@ describe("grouped usages: what is a test, what is an import", function()
     vim.api.nvim_buf_delete(buf, { force = true })
   end)
 end)
+
+describe("grouped usages from gr: the declaration row and the single-usage jump", function()
+  local N = require("xyno_rust.rust_nav")
+
+  local function at(path, line, col)
+    return {
+      uri = vim.uri_from_fname(path),
+      range = { start = { line = line, character = col }, ["end"] = { line = line, character = col + 4 } },
+    }
+  end
+
+  local function open()
+    local dir = vim.fs.normalize(vim.uv.fs_realpath(H.tmpdir()))
+    local file = dir .. "/m.rs"
+    vim.fn.writefile({ "pub fn used() {}", "pub fn a() {", "    used();", "}" }, file)
+    local buf = H.open(file)
+    stub(vim.lsp, "get_clients", function()
+      return { { offset_encoding = "utf-16" } }
+    end)
+    return buf, file
+  end
+
+  local function ask(opts)
+    local got
+    opts.pick = function(items, popts, summary)
+      got = { items = items, popts = popts, summary = summary }
+    end
+    N.all_usages(opts)
+    H.wait_for(function()
+      return got
+    end, 3000, "picker")
+    return got
+  end
+
+  it("opts.declaration lists it first and does not count it as a usage", function()
+    local buf, file = open()
+    stub(N, "request_references", function(_, _, cb)
+      cb({ at(file, 2, 4) })
+    end)
+    stub(N, "request_declaration", function(_, _, cb)
+      cb({ at(file, 0, 7) })
+    end)
+    local got = ask({ declaration = true })
+    H.eq(
+      { "decl:1", "code:3" },
+      vim.tbl_map(function(i)
+        return i.group .. ":" .. i.lnum
+      end, got.items)
+    )
+    H.match(got.summary, "1 usage(s) in 1 file(s): code 1", true)
+    -- without it (:RustUsages) only usages are listed
+    H.eq(1, #ask({}).items)
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it("jump_single does not jump onto the usage the cursor is already on: the view says it is the only one", function()
+    local buf, file = open()
+    stub(N, "request_references", function(_, _, cb)
+      cb({ at(file, 2, 4) })
+    end)
+    vim.api.nvim_win_set_cursor(0, { 3, 5 })
+    H.eq(1, #ask({ jump_single = true }).items)
+    H.eq(3, vim.api.nvim_win_get_cursor(0)[1])
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+end)
