@@ -1,7 +1,7 @@
--- Async / tokio debugging help. A debugger (DAP) can not list tokio tasks: tasks are heap objects the
--- runtime schedules, not threads, so gdb / lldb / CodeLLDB show worker threads and the poll frames. The
--- tool for the task list is tokio-console, which talks to the program through the `console-subscriber`
--- crate. This module does what is possible from the editor:
+-- Async / tokio debugging help. The debug protocol has no notion of tokio tasks: they are heap objects the
+-- runtime schedules, not threads, so CodeLLDB on its own shows worker threads and the poll frames. A host
+-- config can read the task list out of the debuggee (xynovim: `:AsyncTasks`); live statistics come from
+-- tokio-console, which talks to the program through the `console-subscriber` crate. This module does:
 --
 --   :TokioConsole         checks the project (tokio, console-subscriber, `--cfg tokio_unstable`, the init
 --                         call, the tokio-console binary) and prints what is missing, each with the line
@@ -139,8 +139,16 @@ function M.checks(s)
   return out
 end
 
+--- The host's task view inside the debugger, when it has one.
+local function task_view()
+  return vim.fn.exists(":AsyncTasks") == 2
+end
+
 function M.report(checks, attrs)
-  local lines = { "tokio-console (the async task list; a debugger can not show tasks):" }
+  local lines = {
+    task_view() and "tokio-console (live task statistics; in a debug session :AsyncTasks lists the tasks):"
+      or "tokio-console (the async task list; a debugger can not show tasks):",
+  }
   local all = true
   for _, c in ipairs(checks) do
     lines[#lines + 1] = (c.ok and "  [x] " or "  [ ] ") .. c.text
@@ -152,8 +160,9 @@ function M.report(checks, attrs)
   if #attrs > 0 then
     lines[#lines + 1] = ("This buffer has %d tokio entry point(s)."):format(#attrs)
   end
-  lines[#lines + 1] =
-    "Debugger side: async frames are renamed (…::{{closure}} shows its function), but tasks are not threads: breakpoints"
+  lines[#lines + 1] = task_view()
+      and "Debugger side: :AsyncTasks shows each task's await chain. Tasks are not threads: breakpoints"
+    or "Debugger side: async frames are renamed (…::{{closure}} shows its function), but tasks are not threads: breakpoints"
   lines[#lines + 1] = "inside async fns work, stepping across .await continues on whichever worker polls next."
   return table.concat(lines, "\n"), all
 end
@@ -225,7 +234,8 @@ function M.debug_hint(buf)
   end
   told[root] = true
   vim.notify(
-    "xyno-rust: async code: a debugger shows threads, not tokio tasks. :TokioConsole lists the tasks (and says what to add to the project).",
+    task_view() and "xyno-rust: async code: :AsyncTasks lists every tokio task and the line it waits at."
+      or "xyno-rust: async code: a debugger shows threads, not tokio tasks. :TokioConsole lists the tasks (and says what to add to the project).",
     vim.log.levels.INFO
   )
   return true
