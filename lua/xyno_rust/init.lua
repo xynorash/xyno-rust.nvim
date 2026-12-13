@@ -163,6 +163,8 @@ function M.setup(opts)
     vim.notify("xyno-rust: invalid options ignored:\n  " .. table.concat(problems, "\n  "), vim.log.levels.WARN)
   end
   require("xyno_rust.ui").setup()
+  -- always on: no server edit is applied to a text it was not computed for
+  require("xyno_rust.edit_guard").setup()
   local sub = { commands = opts.commands }
   local m = opts.modules
   if m.context then

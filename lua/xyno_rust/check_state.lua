@@ -1,0 +1,265 @@
+-- Do the compiler's diagnostics (and the quick fixes made from them) describe the text that is there NOW?
+--
+-- rust-analyzer's own diagnostics and assists are computed on demand from the current text and carry a
+-- document version. The fixes of `cargo check` / clippy are not: the server keeps the edit the compiler
+-- suggested, with no version, and goes on offering it after the text has changed, until the next check
+-- has reported. Applied then, it deletes or rewrites whatever now stands at the old positions (seen on
+-- rust-analyzer 1.100: for ~100 ms after `:w`, and for as long as a changed buffer stays unsaved).
+-- bacon-ls does the same with the ranges inside the diagnostics the client sends back to it.
+--
+-- So such a fix counts only when the check that produced it is known to have read this very text:
+--   * rust-analyzer (checks the files on disk): the buffer equals the file, no check is running, and
+--     the newest finished check STARTED after the file last changed
+--   * bacon-ls (checks the buffers): nothing was typed since it last reported
+-- and in both cases the source lines the compiler quoted must still be the buffer's lines.
+local M = {}
+
+---@type table<integer, { active: table<string, number>, last: number?, gens: table<integer, integer>?, begin_gens: table<integer, integer>?, published: table<integer, integer> }>
+local state = {}
+
+local function st(id)
+  state[id] = state[id] or { active = {}, published = {} }
+  return state[id]
+end
+
+--- Wall clock in nanoseconds, comparable with file times.
+function M.now()
+  local t = assert(vim.uv.clock_gettime("realtime"))
+  return t.sec * 1e9 + t.nsec
+end
+
+--- When the file last changed (content or metadata), nil when it is not there.
+function M.file_time(path)
+  local s = vim.uv.fs_stat(path)
+  if not s then
+    return nil
+  end
+  return math.max(s.mtime.sec * 1e9 + s.mtime.nsec, s.ctime.sec * 1e9 + s.ctime.nsec)
+end
+
+-- ------------------------------------------------------------------ buffers
+
+local gens, attached = {}, {}
+
+--- A counter of the text changes of a loaded buffer. Not b:changedtick: writing bumps that too, and
+--- an auto-save between a request and its answer would make every edit look stale.
+---@param buf integer
+---@return integer
+function M.generation(buf)
+  if not attached[buf] then
+    gens[buf] = (gens[buf] or 0) + 1
+    local function bump()
+      gens[buf] = gens[buf] + 1
+    end
+    attached[buf] = vim.api.nvim_buf_attach(buf, false, {
+      on_lines = bump,
+      on_reload = bump,
+      on_detach = function()
+        attached[buf] = nil
+        bump()
+      end,
+    }) or nil
+  end
+  return gens[buf]
+end
+
+--- The loaded buffer of `path`, or nil. (bufnr() takes a pattern, so names are compared.)
+function M.buffer_of(path)
+  local want = vim.fs.normalize(path)
+  local real = vim.fs.normalize(vim.uv.fs_realpath(path) or path)
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(b) then
+      local name = vim.api.nvim_buf_get_name(b)
+      if name ~= "" then
+        name = vim.fs.normalize(name)
+        if name == want or name == real then
+          return b
+        end
+      end
+    end
+  end
+end
+
+--- Whether the file on disk holds exactly the buffer's lines.
+local function disk_is_buffer(path, buf)
+  local ok, disk = pcall(vim.fn.readfile, path)
+  if not ok then
+    return false
+  end
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  if #disk == 0 then
+    disk = { "" }
+  end
+  if #disk ~= #lines then
+    return false
+  end
+  disk[1] = disk[1]:gsub("^\239\187\191", "")
+  for i, l in ipairs(disk) do
+    if l ~= lines[i] and l:gsub("\r$", "") ~= lines[i] then
+      return false
+    end
+  end
+  return true
+end
+
+-- ------------------------------------------------------------------- checks
+
+--- Whether rust-analyzer client `id` (or bacon-ls) has ever reported a check run.
+function M.ran(id)
+  return st(id).last ~= nil or next(st(id).active) ~= nil
+end
+
+function M.running(id)
+  return next(st(id).active) ~= nil
+end
+
+--- Feed one $/progress of a client (the LspProgress autocmd of setup(); specs call it directly).
+--- Only the check runs matter: rust-analyzer's "flycheck" tokens, every token of bacon-ls.
+---@param client { id: integer, name: string, attached_buffers?: table }
+function M.progress(client, token, kind)
+  local bacon = client.name == "bacon_ls"
+  if not bacon and not token:find("flycheck", 1, true) then
+    return
+  end
+  local s = st(client.id)
+  if kind == "begin" then
+    s.active[token] = M.now()
+    if bacon then
+      s.begin_gens = {}
+      for b in pairs(client.attached_buffers or {}) do
+        if vim.api.nvim_buf_is_loaded(b) then
+          s.begin_gens[b] = M.generation(b)
+        end
+      end
+    end
+  elseif kind == "end" and s.active[token] then
+    -- the START of the finished run: a run that was cancelled because the file was saved again
+    -- started before that save, and so does not count for the new text
+    s.last = math.max(s.last or 0, s.active[token])
+    s.active[token] = nil
+    if bacon and not next(s.active) then
+      s.gens = s.begin_gens
+    end
+  end
+end
+
+--- A publishDiagnostics of client `id` arrived for `uri`: note how far the buffer's text had got.
+function M.published(id, uri)
+  local ok, path = pcall(vim.uri_to_fname, uri)
+  local buf = ok and M.buffer_of(path)
+  if buf then
+    st(id).published[buf] = M.generation(buf)
+  end
+end
+
+--- Has rust-analyzer's newest check read the text of `path` as the editor shows it now?
+---@return boolean ok, string? why
+function M.fresh(id, path)
+  local s = st(id)
+  local buf = M.buffer_of(path)
+  if buf and vim.bo[buf].modified then
+    return false, "the file has unsaved changes"
+  end
+  if next(s.active) then
+    return false, "cargo check is still running"
+  end
+  local changed = M.file_time(path)
+  if not (changed and s.last and s.last > changed) then
+    return false, "cargo check has not run since the file changed"
+  end
+  if buf and not disk_is_buffer(path, buf) then
+    return false, "the file on disk differs from the buffer"
+  end
+  return true
+end
+
+--- The same for bacon-ls, which checks the buffers as they are typed.
+---@return boolean ok, string? why
+function M.fresh_bacon(id, path)
+  local s = st(id)
+  local buf = M.buffer_of(path)
+  if not buf then
+    return false, "the file is not open"
+  end
+  if next(s.active) then
+    return false, "clippy is still running"
+  end
+  local now = M.generation(buf)
+  if (s.published[buf] and s.published[buf] ~= now) or (s.gens and s.gens[buf] and s.gens[buf] ~= now) then
+    return false, "the text changed since clippy reported"
+  end
+  return true
+end
+
+-- ------------------------------------------------------------ quoted source
+
+--- The source lines a rendered compiler diagnostic quotes for its primary span:
+--- { [line number] = text }, and the file they are in.
+---@param rendered string
+---@return table<integer, string> lines, string? file
+function M.quoted(rendered)
+  local out, file = {}, nil
+  for line in (rendered .. "\n"):gmatch("([^\n]*)\n") do
+    local arrow = line:match("^%s*%-%->%s+(.-):%d+:%d+%s*$")
+    if arrow then
+      if file then
+        break
+      end
+      file = arrow
+    elseif file then
+      local n, code = line:match("^%s*(%d+)%s*|(.*)$")
+      if n then
+        out[tonumber(n)] = code:sub(2)
+      elseif not (line:find("^%s*|") or line:find("^%s*%.%.%.")) then
+        break -- the help / note sections quote the SUGGESTED text, not the source
+      end
+    end
+  end
+  return out, file
+end
+
+--- Whether a diagnostic's quoted source disagrees with the buffer: the compiler saw another text.
+--- rustc prints tabs as four spaces, adds a margin for multi-line spans and trims very long lines,
+--- so a quoted line must be CONTAINED in the buffer line.
+---@param buf integer
+---@param rendered? string
+function M.contradicts(buf, rendered)
+  if type(rendered) ~= "string" then
+    return false
+  end
+  local lines, file = M.quoted(rendered)
+  if not file then
+    return false
+  end
+  local name = vim.fs.normalize(vim.api.nvim_buf_get_name(buf))
+  file = vim.fs.normalize(file)
+  if name ~= file and name:sub(-#file - 1) ~= "/" .. file then
+    return false -- quotes another file
+  end
+  for lnum, code in pairs(lines) do
+    code = code:gsub("^%.%.%.", ""):gsub("%.%.%.%s*$", ""):gsub("^[%s|/_]+", ""):gsub("%s+$", "")
+    local here = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1]
+    if code ~= "" and not (here and (here:gsub("\t", "    ")):find(code, 1, true)) then
+      return true
+    end
+  end
+  return false
+end
+
+-- -------------------------------------------------------------------- setup
+
+function M.setup()
+  local group = vim.api.nvim_create_augroup("xyno_rust_check_state", { clear = true })
+  vim.api.nvim_create_autocmd("LspProgress", {
+    group = group,
+    callback = function(ev)
+      local client = vim.lsp.get_client_by_id(ev.data.client_id)
+      if client and (client.name == "rust-analyzer" or client.name == "bacon_ls") then
+        local v = ev.data.params.value
+        M.progress(client, tostring(ev.data.params.token), type(v) == "table" and v.kind or "")
+      end
+    end,
+  })
+end
+
+return M
