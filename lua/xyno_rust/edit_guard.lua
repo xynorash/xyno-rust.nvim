@@ -207,6 +207,28 @@ end
 ---@type table<integer, { count: integer, why: string }>
 M.hidden = {}
 
+--- bacon-ls takes rustc's columns, which count characters, for the protocol's code units: on a line with
+--- a character outside the BMP (an emoji) its edit would start and end one unit early per such character.
+--- Only for a fix that is current: the lines are then the ones rustc counted on.
+local function character_columns(client, a)
+  local enc = client.offset_encoding or "utf-16"
+  if enc == "utf-32" or type(a.edit) ~= "table" then
+    return
+  end
+  for uri, edits in pairs(a.edit.changes or {}) do
+    local buf = check.buffer_of(uri_of.to_fname(uri))
+    for _, e in ipairs(buf and edits or {}) do
+      for _, p in ipairs({ e.range.start, e.range["end"] }) do
+        local line = vim.api.nvim_buf_get_lines(buf, p.line, p.line + 1, false)[1] or ""
+        local ok, byte = pcall(vim.str_byteindex, line, "utf-32", p.character, false)
+        if ok then
+          p.character = vim.str_utfindex(line, enc, byte, false)
+        end
+      end
+    end
+  end
+end
+
 local function actions_of(client, result, snap, invoked)
   local out, id = {}, keep(snap)
   local count, reason = 0, nil
@@ -215,6 +237,9 @@ local function actions_of(client, result, snap, invoked)
     if why then
       count, reason = count + 1, why
     else
+      if client.name == "bacon_ls" then
+        character_columns(client, a)
+      end
       a._xynoStamp = id
       if type(a.edit) == "table" then
         a.edit._xynoStamp = id

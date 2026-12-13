@@ -98,11 +98,11 @@ end
 --- the raw LSP errors (nil when none), so a caller can tell "nothing to offer"
 --- from "rust-analyzer was busy".
 --- opts: diagnostics (vim.Diagnostic[]), only (kind prefixes), trigger
---- ("invoked" default | "automatic").
+--- ("invoked" default | "automatic"), clients (another server than rust-analyzer).
 function M.request(bufnr, range, opts, cb)
   opts = opts or {}
   bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
-  local clients = M.clients(bufnr)
+  local clients = opts.clients or M.clients(bufnr)
   if #clients == 0 then
     return vim.schedule(function()
       cb({}, { { code = -1, message = "no " .. M.client_name .. " client attached" } })

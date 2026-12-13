@@ -3,7 +3,7 @@
 --   :RustActions     every code action at the cursor / selection, each with the diff it would make
 --   :RustRefactor    only refactor.* (extract, inline, rewrite, ...), same preview
 --   :RustFixAll      apply rust-analyzer's PREFERRED quick fixes for the diagnostics of this buffer,
---                    as one undo step (rust-analyzer has no source.fixAll; this is built from its
+--                    plus clippy's machine-applicable fixes (bacon-ls), as one undo step (neither server has a source.fixAll; this is built from their
 --                    per-diagnostic quick fixes)
 --
 -- The preview is computed from the action's own edit (after codeAction/resolve, which rust-analyzer
@@ -14,6 +14,7 @@ local uri_of = require("xyno_rust.uri")
 local ca = require("xyno_rust.code_actions")
 local check = require("xyno_rust.check_state")
 local guard = require("xyno_rust.edit_guard")
+local live = require("xyno_rust.live_check")
 
 local M = {}
 
@@ -372,21 +373,25 @@ end
 -- ------------------------------------------------------------------ fix all
 
 --- The text edits of a resolved action when it is safe to merge: only this buffer, no file operations,
---- no command. nil otherwise.
-local function buffer_edits(a, uri)
+--- no command. nil otherwise. (The file is compared, not the spelling of its URI: bacon-ls encodes its own.)
+local function buffer_edits(a, buf)
+  local function here(uri)
+    local ok, path = pcall(uri_of.to_fname, uri)
+    return ok and check.buffer_of(path) == buf
+  end
   if not a.edit or (a.command and a.command.command) then
     return nil
   end
   local edit = M.plain_edit(a.edit)
   local edits
   for _, dc in ipairs(edit.documentChanges or {}) do
-    if dc.kind or not dc.textDocument or dc.textDocument.uri ~= uri then
+    if dc.kind or not dc.textDocument or not here(dc.textDocument.uri) then
       return nil
     end
     edits = vim.list_extend(edits or {}, dc.edits)
   end
   for u, e in pairs(edit.changes or {}) do
-    if u ~= uri then
+    if not here(u) then
       return nil
     end
     edits = vim.list_extend(edits or {}, e)
@@ -506,24 +511,116 @@ end
 --- How long a save gets to start its own check before fix-all asks for one.
 M.check_start_ms = 1500
 
+--- The bacon-ls clients of a buffer (the clippy tier). Specs replace this to fake a server.
+function M.clippy_clients(buf)
+  return vim.lsp.get_clients({ bufnr = buf, name = "bacon_ls" })
+end
+
+local CLIPPY = "bacon-ls"
+
+--- cb(true) once a bacon-ls run has read the text of `buf` and its results are here. cb(false, why) when
+--- that cannot be had within `timeout` ms; cb(nil, why) when the buffer changed meanwhile. A held or
+--- debounced change is sent at once; a server that then stays quiet (the file was reloaded, say) is sent
+--- the text again.
+local function await_clippy(client, buf, timeout, cb)
+  local text = check.generation(buf)
+  local began, asked, told = vim.uv.now(), false, false
+  local function send()
+    pcall(function()
+      require("vim.lsp._changetracking").flush(client, buf)
+    end)
+    live.flush(client)
+  end
+  send()
+  local function poll()
+    if not vim.api.nvim_buf_is_valid(buf) or check.generation(buf) ~= text then
+      return cb(nil, "the buffer changed while waiting for clippy; run it again")
+    end
+    if client.is_stopped and client:is_stopped() then
+      return cb(false, "clippy stopped")
+    end
+    if check.caught_up(client.id, buf) then
+      return cb(true)
+    end
+    local waited = vim.uv.now() - began
+    if waited >= timeout then
+      return cb(false, "clippy has not checked this text yet")
+    end
+    if not told and waited >= M.check_start_ms then
+      told = true
+      vim.notify("xyno-rust: fix all: waiting for clippy to read the text ...", vim.log.levels.INFO)
+    end
+    if not asked and waited >= M.check_start_ms and not check.running(client.id) then
+      asked = true
+      local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, true)
+      local eol = vim.bo[buf].fileformat == "dos" and "\r\n" or "\n"
+      client:notify("textDocument/didChange", {
+        textDocument = { uri = uri_of.from_buf(buf), version = vim.lsp.util.buf_versions[buf] or 0 },
+        contentChanges = {
+          { text = table.concat(lines, eol) .. ((vim.bo[buf].eol or vim.bo[buf].fixeol) and eol or "") },
+        },
+      })
+      send()
+    end
+    vim.defer_fn(poll, 25)
+  end
+  poll()
+end
+
+--- The edits of `edits` (positions in code units of `enc`) as byte positions, which every server's can
+--- be merged in.
+local function in_bytes(edits, buf, enc)
+  local out = vim.deepcopy(edits)
+  if enc == "utf-8" then
+    return out
+  end
+  for _, e in ipairs(out) do
+    for _, p in ipairs({ e.range.start, e.range["end"] }) do
+      local line = vim.api.nvim_buf_get_lines(buf, p.line, p.line + 1, false)[1]
+      local ok, byte = pcall(vim.str_byteindex, line or "", enc, p.character, false)
+      p.character = ok and line and byte or p.character
+    end
+  end
+  return out
+end
+
+--- Edits of two servers that merely touch can still be two spellings of one fix (rust-analyzer inserts
+--- the `_` of an unused name, clippy replaces the name): the second waits for the next run.
+local function touching(a, b)
+  local function le(p, q)
+    return p.line < q.line or (p.line == q.line and p.character <= q.character)
+  end
+  for _, x in ipairs(a) do
+    for _, y in ipairs(b) do
+      if le(x.range.start, y.range["end"]) and le(y.range.start, x.range["end"]) then
+        return true
+      end
+    end
+  end
+  return false
+end
+
 --- Apply the preferred quick fixes of every trustworthy diagnostic of `buf` (see above) whose edit
 --- stays inside the buffer, as ONE text edit (one undo step). Identical fixes (rust-analyzer reports a
 --- hint diagnostic next to the warning) are applied once, overlapping ones are left for a second run.
 --- One round: after the edit the diagnostics are stale until rust-analyzer / cargo check publish
 --- again, so chaining is running the command again. Nothing is applied if the buffer changes while
---- the fixes are being collected. cb({ applied, remaining, skipped, err? }): `skipped` counts the
+--- the fixes are being collected. cb({ applied, remaining, skipped, clippy?, err? }): `skipped` counts the
 --- diagnostics left out because they describe the saved text and the buffer has unsaved changes.
+--- Clippy's machine-applicable fixes (bacon-ls) are applied too, once clippy has read this very text
+--- (saved or not); `clippy` says why they could not be.
 ---@param buf integer
----@param opts? { severity?: integer, wait_ms?: integer, check_ms?: integer }
----@param cb fun(res: { applied: integer, remaining: integer, skipped: integer, err?: string })
+---@param opts? { severity?: integer, wait_ms?: integer, check_ms?: integer, clippy_ms?: integer }
+---@param cb fun(res: { applied: integer, remaining: integer, skipped: integer, clippy?: string, err?: string })
 function M.fix_all(buf, opts, cb)
   opts = opts or {}
-  local skipped = 0
+  local skipped, no_clippy = 0, nil
   local function finish(n, err)
     cb({
       applied = n,
       remaining = vim.api.nvim_buf_is_valid(buf) and #vim.diagnostic.get(buf) or 0,
       skipped = skipped,
+      clippy = no_clippy,
       err = err,
     })
   end
@@ -535,25 +632,28 @@ function M.fix_all(buf, opts, cb)
       return finish(0, "buffer is gone")
     end
     local function collect()
-      local uri = uri_of.from_buf(buf)
       local tick = vim.api.nvim_buf_get_changedtick(buf)
       local unsaved = vim.bo[buf].modified
-      local diags = {}
+      local rust, clippy = ca.clients(buf)[1], M.clippy_clients(buf)[1]
+      local jobs = {}
       for _, d in ipairs(vim.diagnostic.get(buf)) do
         if not opts.severity or d.severity <= opts.severity then
-          if unsaved and not NATIVE[d.source or ""] then
+          if d.source == CLIPPY and clippy then
+            -- bacon-ls checks the buffer itself, saved or not
+            if not no_clippy then
+              jobs[#jobs + 1] = { d = d, client = clippy, clippy = true }
+            end
+          elseif unsaved and not NATIVE[d.source or ""] then
             skipped = skipped + 1
           else
-            diags[#diags + 1] = d
+            jobs[#jobs + 1] = { d = d, client = rust }
           end
         end
       end
-      if #diags == 0 then
+      if #jobs == 0 then
         return finish(0)
       end
-      local client = ca.clients(buf)[1]
-      local enc = client and client.offset_encoding or "utf-16"
-      local pending, picked, failed = #diags, {}, nil
+      local pending, picked, failed = #jobs, {}, nil
       local function one_done()
         pending = pending - 1
         if pending > 0 then
@@ -562,13 +662,31 @@ function M.fix_all(buf, opts, cb)
         if not vim.api.nvim_buf_is_valid(buf) or vim.api.nvim_buf_get_changedtick(buf) ~= tick then
           return finish(0, "the buffer changed while the fixes were collected; run it again")
         end
-        M._apply_round(buf, uri, picked, failed, finish)
+        -- in the order of the diagnostics, not of the answers
+        local ordered = {}
+        for i = 1, #jobs do
+          vim.list_extend(ordered, picked[i] or {})
+        end
+        M._apply_round(buf, ordered, failed, finish)
       end
-      for _, d in ipairs(diags) do
+      for i, job in ipairs(jobs) do
+        local d, enc = job.d, job.client and job.client.offset_encoding or "utf-16"
         local range = { start = { d.lnum, d.col }, ["end"] = { d.end_lnum or d.lnum, d.end_col or d.col } }
-        local params = { diagnostics = { fresh(d, buf, enc) }, only = { "quickfix" }, quiet = true }
+        local params = {
+          diagnostics = { fresh(d, buf, enc) },
+          only = { "quickfix" },
+          quiet = true,
+          clients = job.clippy and { job.client } or nil,
+        }
         ca.request(buf, range, params, function(list, errs)
           failed = failed or (errs and #list == 0 and errs[1] and errs[1].message) or nil
+          if job.clippy then
+            -- every fix bacon-ls offers is one the compiler marked machine-applicable
+            picked[i] = vim.tbl_map(function(a)
+              return { action = a, enc = enc, clippy = true }
+            end, list or {})
+            return one_done()
+          end
           local pref = vim.tbl_filter(function(a)
             return a.is_preferred
           end, list or {})
@@ -576,43 +694,60 @@ function M.fix_all(buf, opts, cb)
             return one_done()
           end
           ca.resolve_async(pref[1], function(r)
-            picked[#picked + 1] = r
+            picked[i] = { { action = r, enc = enc } }
             one_done()
           end)
         end)
       end
     end
+    local function with_clippy()
+      local client = M.clippy_clients(buf)[1]
+      if not client then
+        return collect()
+      end
+      await_clippy(client, buf, opts.clippy_ms or 60000, function(ok, why)
+        if ok == nil then
+          return finish(0, why)
+        end
+        if not ok then
+          no_clippy = why
+        end
+        collect()
+      end)
+    end
     -- a changed file the editor has not noticed yet is read in first
     pcall(vim.cmd, "silent! checktime " .. buf)
     local client = ca.clients(buf)[1]
     if not needs_check(client, buf) then
-      return collect()
+      return with_clippy()
     end
     await_check(client, buf, opts.check_ms or 60000, function(ok, why)
       if not ok then
         return finish(0, why)
       end
-      collect()
+      with_clippy()
     end)
   end)
 end
 
---- Merge the edits of `actions` (resolved) into one apply. cb(n_applied, err).
-function M._apply_round(buf, uri, actions, failed, cb)
+--- Merge the edits of the picked actions (resolved) into one apply. cb(n_applied, err).
+function M._apply_round(buf, picked, failed, cb)
   local chosen, merged = {}, {}
-  for _, a in ipairs(actions) do
-    local edits = a and guard.unchanged(a, buf) and buffer_edits(a, uri)
+  for _, p in ipairs(picked) do
+    local a = p.action
+    local edits = a and guard.unchanged(a, buf) and buffer_edits(a, buf)
     if edits then
+      edits = in_bytes(edits, buf, p.enc)
       local dup, clash = false, false
       for _, c in ipairs(chosen) do
-        if same_edits(c, edits) then
+        if same_edits(c.edits, edits) then
           dup = true
-        elseif ca.overlap(c, edits) then
+        elseif ca.overlap(c.edits, edits) or (c.clippy ~= p.clippy and touching(c.edits, edits)) then
           clash = true
         end
       end
       if not dup and not clash then
-        chosen[#chosen + 1] = edits
+        chosen[#chosen + 1] = { edits = edits, clippy = p.clippy }
         vim.list_extend(merged, edits)
       end
     end
@@ -620,8 +755,7 @@ function M._apply_round(buf, uri, actions, failed, cb)
   if #chosen == 0 then
     return cb(0, failed)
   end
-  local client = ca.clients(buf)[1]
-  local ok, err = pcall(vim.lsp.util.apply_text_edits, merged, buf, client and client.offset_encoding or "utf-16")
+  local ok, err = pcall(vim.lsp.util.apply_text_edits, merged, buf, "utf-8")
   if not ok then
     return cb(0, tostring(err))
   end
@@ -642,6 +776,9 @@ function M.fix_all_cmd()
     if res.skipped > 0 then
       left = left
         .. ("; %d from cargo check skipped: they describe the saved text, save (:w) and run again"):format(res.skipped)
+    end
+    if res.clippy then
+      left = left .. "; clippy's fixes left out: " .. res.clippy
     end
     if res.applied == 0 then
       return vim.notify(

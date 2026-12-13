@@ -123,7 +123,14 @@ nothing. Calling it again replaces the autocommands.
                         the buffer has unsaved changes (they describe the
                         saved text); it waits for rust-analyzer to be idle,
                         and after |:write| for the check that reads the saved
-                        text.
+                        text. With bacon-ls attached, clippy's
+                        machine-applicable fixes are applied in the same step,
+                        once clippy has read the text in the buffer.
+
+                                                       *xyno_rust.live_check*
+require("xyno_rust.live_check").protect({client}, {ms}) keeps bacon-ls's quiet
+period on the editor's side: changes are sent after {ms} without one, or at once
+on save. Configure the server with updateOnInsertDebounceMillis = 0.
 
 No server edit is applied to a text it was not computed for (|xyno_rust.edit_guard|
 is on after setup()): requests that answer with edits are stamped with the

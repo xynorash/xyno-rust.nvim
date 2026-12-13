@@ -15,11 +15,11 @@
 local uri_of = require("xyno_rust.uri")
 local M = {}
 
----@type table<integer, { active: table<string, number>, last: number?, gens: table<integer, integer>?, begin_gens: table<integer, integer>?, published: table<integer, integer> }>
+---@type table<integer, { active: table<string, number>, last: number?, gens: table<integer, integer>?, begun: table<string, table<integer, integer>>, sent: table<integer, integer>, unsent: table<integer, boolean>, published: table<integer, integer>, done: fun()? }>
 local state = {}
 
 local function st(id)
-  state[id] = state[id] or { active = {}, published = {} }
+  state[id] = state[id] or { active = {}, begun = {}, sent = {}, unsent = {}, published = {} }
   return state[id]
 end
 
@@ -120,10 +120,38 @@ function M.running(id)
   return next(st(id).active) ~= nil
 end
 
+-- What bacon-ls has been sent, where xyno_rust.live_check holds changes back.
+
+--- A change of `buf` is held: the server does not have the buffer's text.
+function M.holding(id, buf)
+  st(id).unsent[buf] = true
+end
+
+--- The text of generation `gen` of `buf` went to the server.
+function M.sent(id, buf, gen)
+  st(id).sent[buf], st(id).unsent[buf] = gen, nil
+end
+
+--- The server read `buf` from disk again (didOpen) or closed it.
+function M.forget(id, buf)
+  st(id).sent[buf], st(id).unsent[buf] = nil, nil
+end
+
+--- `fn` runs after every successful check run of bacon-ls client `id`.
+function M.on_run_done(id, fn)
+  st(id).done = fn
+end
+
+--- The generation of `buf` a run that starts now will read.
+local function read_generation(s, buf)
+  return s.sent[buf] or (s.unsent[buf] and -1 or M.generation(buf))
+end
+
 --- Feed one $/progress of a client (the LspProgress autocmd of setup(); specs call it directly).
 --- Only the check runs matter: rust-analyzer's "flycheck" tokens, every token of bacon-ls.
 ---@param client { id: integer, name: string, attached_buffers?: table }
-function M.progress(client, token, kind)
+---@param message? string bacon-ls names the runs it gave up on here
+function M.progress(client, token, kind, message)
   local bacon = client.name == "bacon_ls"
   if not bacon and not token:find("flycheck", 1, true) then
     return
@@ -132,20 +160,28 @@ function M.progress(client, token, kind)
   if kind == "begin" then
     s.active[token] = M.now()
     if bacon then
-      s.begin_gens = {}
+      s.begun[token] = {}
       for b in pairs(client.attached_buffers or {}) do
         if vim.api.nvim_buf_is_loaded(b) then
-          s.begin_gens[b] = M.generation(b)
+          s.begun[token][b] = read_generation(s, b)
         end
       end
     end
   elseif kind == "end" and s.active[token] then
+    if bacon and message and (message:find("cancel", 1, true) or message:find("superseded", 1, true)) then
+      -- a run a newer one replaced reported nothing about any text
+      s.active[token], s.begun[token] = nil, nil
+      return
+    end
     -- the START of the finished run: a run that was cancelled because the file was saved again
     -- started before that save, and so does not count for the new text
     s.last = math.max(s.last or 0, s.active[token])
     s.active[token] = nil
-    if bacon and not next(s.active) then
-      s.gens = s.begin_gens
+    if bacon then
+      s.gens, s.begun[token] = s.begun[token], nil
+      if not next(s.active) and s.done then
+        vim.schedule(s.done)
+      end
     end
   end
 end
@@ -192,10 +228,24 @@ function M.fresh_bacon(id, path)
     return false, "clippy is still running"
   end
   local now = M.generation(buf)
-  if (s.published[buf] and s.published[buf] ~= now) or (s.gens and s.gens[buf] and s.gens[buf] ~= now) then
+  if s.unsent[buf] or (s.published[buf] and s.published[buf] ~= now) or (s.gens and s.gens[buf] and s.gens[buf] ~= now) then
     return false, "the text changed since clippy reported"
   end
   return true
+end
+
+--- Whether a finished bacon-ls run has read the text `buf` holds now (and reported on it).
+function M.caught_up(id, buf)
+  local s = st(id)
+  if next(s.active) or s.unsent[buf] or not s.gens then
+    return false
+  end
+  local read = s.gens[buf]
+  if read == nil then
+    -- attached after the run had started: it read the file
+    return not vim.bo[buf].modified and disk_is_buffer(vim.api.nvim_buf_get_name(buf), buf)
+  end
+  return read == M.generation(buf)
 end
 
 -- ------------------------------------------------------------ quoted source
@@ -263,7 +313,8 @@ function M.setup()
       local client = vim.lsp.get_client_by_id(ev.data.client_id)
       if client and (client.name == "rust-analyzer" or client.name == "bacon_ls") then
         local v = ev.data.params.value
-        M.progress(client, tostring(ev.data.params.token), type(v) == "table" and v.kind or "")
+        v = type(v) == "table" and v or {}
+        M.progress(client, tostring(ev.data.params.token), v.kind or "", v.message)
       end
     end,
   })
