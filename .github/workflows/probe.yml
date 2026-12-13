@@ -1,0 +1,32 @@
+name: probe (temporary)
+
+on:
+  push:
+    branches: [probe/windows-misc]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Neovim
+        env:
+          NVIM_SHA256: de8625ba8cf65ebf40eb80a388ba1ec8e9c15b30218821e2c639119b05920de1
+        run: |
+          $zip = Join-Path $env:RUNNER_TEMP 'nvim-win64.zip'
+          Invoke-WebRequest -Uri "https://github.com/neovim/neovim/releases/download/v0.12.5/nvim-win64.zip" -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:NVIM_SHA256.ToUpper()) { throw 'sha' }
+          Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $env:RUNNER_TEMP 'nvim')
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:RUNNER_TEMP 'nvim\nvim-win64\bin')
+      - run: rustup component add rust-analyzer
+      - name: full suite
+        run: nvim -l tests/run.lua
