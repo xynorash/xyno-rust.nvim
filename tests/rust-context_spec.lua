@@ -309,14 +309,15 @@ for i = 1, 15 do
 end
 ]]):format(H.repo)
         )
-        -- eight nvims creating their log directory at the same moment can fail one of them (E739 from
-        -- Neovim's own vim.log): make it first, the race under test is the state file's
-        for _, app in ipairs({ "nvim", "nvim-data" }) do
-          vim.fn.mkdir(state .. "/" .. app .. "/logs", "p")
+        -- Neovim's own first start creates these, and its mkdir(.., "p") fails with E739 when another
+        -- instance creates them at the same moment: that race is not what is measured here
+        for _, d in ipairs({ "/nvim/logs", "/nvim-data/logs" }) do
+          vim.fn.mkdir(state .. d, "p")
         end
         local jobs = {}
         for id = 1, 8 do
-          jobs[id] = vim.system({ vim.fn.exepath("nvim"), "--headless", "-u", "NONE", "-l", script, tostring(id) }, {
+          -- the binary under test, not whatever `nvim` is first on PATH
+          jobs[id] = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-l", script, tostring(id) }, {
             env = {
               XDG_STATE_HOME = state,
               XDG_CONFIG_HOME = state,
