@@ -238,6 +238,38 @@ describe("action menu", function()
   end)
 end)
 
+describe("the server's own fixes are not compiler fixes", function()
+  -- rust-analyzer sends some of its own fixes ready made, as documentChanges; for a file that is not
+  -- open they carry no version. They are computed from the current text: offered without any check.
+  it("offers one that edits another file though no check has ever run", function()
+    open()
+    local other = root .. "/src/other.rs"
+    vim.fn.writefile({ "fn private() {}" }, other)
+    ra.answers["textDocument/codeAction"] = function(_, reply)
+      reply({
+        {
+          title = "Change visibility to pub",
+          kind = "quickfix",
+          edit = {
+            documentChanges = {
+              {
+                textDocument = { uri = vim.uri_from_fname(other), version = vim.NIL },
+                edits = {
+                  {
+                    range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } },
+                    newText = "pub ",
+                  },
+                },
+              },
+            },
+          },
+        },
+      })
+    end
+    H.eq({ "Change visibility to pub" }, quickfix_titles(menu()))
+  end)
+end)
+
 describe("Neovim's own code action and rename", function()
   local function code_action(select)
     local old = vim.ui.select

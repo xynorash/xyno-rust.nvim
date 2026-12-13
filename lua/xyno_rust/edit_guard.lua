@@ -150,28 +150,21 @@ end
 
 -- ------------------------------------------------------------- check fixes
 
---- An edit the server did not compute for this request: no document version and nothing left to
---- resolve. For rust-analyzer these are the fixes of cargo check (its own assists are lazy or
---- versioned); every bacon-ls fix is one.
-local function precomputed(client, a)
-  if type(a.edit) ~= "table" or a.data ~= nil then
+--- A fix made from compiler output: an edit that is ready at once (nothing left to resolve) in the
+--- plain `changes` form. rust-analyzer sends cargo check's suggestions so, and bacon-ls all of its fixes;
+--- the server's own assists are lazy or `documentChanges`, computed from the text it has now.
+local function precomputed(a)
+  local edit = a.edit
+  if type(edit) ~= "table" or a.data ~= nil or edit.documentChanges then
     return false
   end
-  if client.name == "bacon_ls" then
-    return true
-  end
-  for _, c in ipairs(M.touched(a.edit)) do
-    if c.version then
-      return false
-    end
-  end
-  return #M.touched(a.edit) > 0
+  return next(edit.changes or {}) ~= nil
 end
 
 --- Why the fix of `a` cannot be trusted for the current text, or nil when it can.
 ---@return string?
 function M.stale(client, a)
-  if not precomputed(client, a) then
+  if not precomputed(a) then
     return nil
   end
   for _, c in ipairs(M.touched(a.edit)) do
