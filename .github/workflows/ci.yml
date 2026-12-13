@@ -35,6 +35,13 @@ jobs:
       - name: Add rust-analyzer
         run: rustup component add rust-analyzer
 
+      - name: Add perf (the recording specs run for real)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q linux-tools-common "linux-tools-$(uname -r)"
+          sudo sysctl -w kernel.perf_event_paranoid=2
+          perf --version
+
       - name: Build the tree-sitter parsers (pinned commits)
         run: |
           build() {
@@ -49,7 +56,7 @@ jobs:
           build yaml https://github.com/tree-sitter-grammars/tree-sitter-yaml "${TS_YAML_SHA}"
 
       - name: Specs
-        run: XYNO_TEST_RTP="$RUNNER_TEMP/ts" nvim -l tests/run.lua
+        run: XYNO_TEST_RTP="$RUNNER_TEMP/ts" XYNO_REQUIRE_PERF=1 nvim -l tests/run.lua
 
       - name: Fetch lazy.nvim (pinned commit)
         run: |

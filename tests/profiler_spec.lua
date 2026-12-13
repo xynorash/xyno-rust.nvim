@@ -240,7 +240,10 @@ describe("view", function()
     trust.require = orig
     vim.env.PATH = old_path
     H.match(asked, "perf script", true)
-    H.eq("script -i " .. data, vim.trim(table.concat(vim.fn.readfile(d .. "/args"), "")))
+    H.eq(
+      "script -i " .. data .. " --inline --full-source-path -F comm,tid,time,period,event,ip,sym,dso,srcline",
+      vim.trim(table.concat(vim.fn.readfile(d .. "/args"), ""))
+    )
     H.eq(10, profile.samples)
   end)
 end)
