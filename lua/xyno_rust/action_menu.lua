@@ -11,6 +11,8 @@
 -- two texts are diffed, so what you see is what applying would do. An action that only runs a command
 -- (no text edit) says so instead of showing a diff.
 local ca = require("xyno_rust.code_actions")
+local check = require("xyno_rust.check_state")
+local guard = require("xyno_rust.edit_guard")
 
 local M = {}
 
@@ -247,18 +249,42 @@ function M.apply(a, cb)
   end)
 end
 
+--- cb() once no cargo check of `client` is running, or after `timeout` ms: asked during a run, the menu
+--- would leave out the compiler's fixes (they cannot be trusted until it ends).
+local function after_check(client, timeout, cb)
+  if not (client and check.running(client.id)) then
+    return cb()
+  end
+  local deadline = vim.uv.now() + timeout
+  local function poll()
+    if check.running(client.id) and vim.uv.now() < deadline then
+      return vim.defer_fn(poll, 50)
+    end
+    cb()
+  end
+  vim.defer_fn(poll, 50)
+end
+
 --- Open the menu. opts: only (kind prefixes), title, range (default: selection or cursor),
 --- filter (function(action) -> boolean), pick (testing: function(items, opts) instead of the picker).
 function M.open(opts)
   opts = opts or {}
   local buf = vim.api.nvim_get_current_buf()
   local range = opts.range or current_range()
-  ca.request(buf, range, { diagnostics = diagnostics_at(buf, range), only = opts.only }, function(list, errs)
+  local client = ca.clients(buf)[1]
+  local function show_menu(list, errs)
     if opts.filter then
       list = vim.tbl_filter(opts.filter, list)
     end
     if #list == 0 then
       local busy = errs and errs[1] and errs[1].message
+      local left_out = client and guard.hidden[client.id]
+      if left_out and not busy then
+        return vim.notify(
+          ("xyno-rust: no code actions here; compiler quick fixes are not offered: %s"):format(left_out.why),
+          vim.log.levels.INFO
+        )
+      end
       return vim.notify(
         busy and ("xyno-rust: no code actions (%s)"):format(busy)
           or "xyno-rust: no " .. (opts.only and "refactorings" or "code actions") .. " here",
@@ -292,8 +318,12 @@ function M.open(opts)
         end
         show("resolving ...")
         ca.resolve_async(item.action, function(r, err)
-          item.diff = r and preview_text(r, vim.lsp.get_client_by_id(r.client_id))
-            or ("(could not resolve: %s)"):format(tostring(err))
+          if not guard.unchanged(item.action, buf) then
+            item.diff = "(the buffer changed since the menu opened: open it again)"
+          else
+            item.diff = r and preview_text(r, vim.lsp.get_client_by_id(r.client_id))
+              or ("(could not resolve: %s)"):format(tostring(err))
+          end
           if ctx.picker and not ctx.picker.closed and ctx.picker:current() == item then
             vim.schedule(function()
               if ctx.preview.win and ctx.preview.win:buf_valid() then
@@ -322,6 +352,11 @@ function M.open(opts)
     if Snacks then
       Snacks.picker(picker_opts)
     end
+  end
+  after_check(client, 3000, function()
+    if vim.api.nvim_buf_is_valid(buf) then
+      ca.request(buf, range, { diagnostics = diagnostics_at(buf, range), only = opts.only }, show_menu)
+    end
   end)
 end
 
@@ -334,36 +369,6 @@ function M.refactor()
 end
 
 -- ------------------------------------------------------------------ fix all
-
-local function pos_cmp(a, b)
-  if a.line ~= b.line then
-    return a.line < b.line and -1 or 1
-  end
-  if a.character ~= b.character then
-    return a.character < b.character and -1 or 1
-  end
-  return 0
-end
-
---- Whether two sets of text edits overlap (touching ranges do not).
-local function overlap(a, b)
-  for _, x in ipairs(a) do
-    for _, y in ipairs(b) do
-      if pos_cmp(x.range.start, y.range["end"]) < 0 and pos_cmp(y.range.start, x.range["end"]) < 0 then
-        return true
-      end
-      -- two insertions at one point would be applied in an arbitrary order
-      if
-        pos_cmp(x.range.start, x.range["end"]) == 0
-        and pos_cmp(x.range.start, y.range.start) == 0
-        and pos_cmp(y.range.start, y.range["end"]) == 0
-      then
-        return true
-      end
-    end
-  end
-  return false
-end
 
 --- The text edits of a resolved action when it is safe to merge: only this buffer, no file operations,
 --- no command. nil otherwise.
@@ -449,6 +454,57 @@ local function fresh(d, buf, enc)
   return copy
 end
 
+--- Whether fix-all has to wait for a check first: the buffer is saved, the server checks (or shows
+--- check diagnostics), and the newest check has not read this text.
+local function needs_check(client, buf)
+  if not client or vim.bo[buf].modified or vim.api.nvim_buf_get_name(buf) == "" then
+    return false
+  end
+  local has = check.ran(client.id)
+  for _, d in ipairs(vim.diagnostic.get(buf)) do
+    local ns = vim.diagnostic.get_namespace(d.namespace)
+    has = has or (not NATIVE[d.source or ""] and ns ~= nil and ns.name:find(".lsp.rust-analyzer.", 1, true) ~= nil)
+  end
+  return has and not check.fresh(client.id, vim.api.nvim_buf_get_name(buf))
+end
+
+--- cb(true) once a check has read the text of `buf` and its results have arrived; cb(false, why) when
+--- that cannot be had within `timeout` ms. A save starts such a check by itself; when none starts
+--- (auto-save, a change on disk, checkOnSave off) it is asked for.
+local function await_check(client, buf, timeout, cb)
+  local path = vim.api.nvim_buf_get_name(buf)
+  local uri = vim.uri_from_bufnr(buf)
+  local text = check.generation(buf)
+  local began, asked = vim.uv.now(), false
+  vim.notify("xyno-rust: fix all: waiting for cargo check to read the saved text ...", vim.log.levels.INFO)
+  local function poll()
+    if not vim.api.nvim_buf_is_valid(buf) or check.generation(buf) ~= text then
+      return cb(false, "the buffer changed while waiting for cargo check; run it again")
+    end
+    local ok, why = check.fresh(client.id, path)
+    if ok then
+      -- the run's diagnostics are sent before the server reads its next request: an answer to one
+      -- means they have arrived
+      return client:request("rust-analyzer/analyzerStatus", { textDocument = { uri = uri } }, function()
+        cb(check.fresh(client.id, path))
+      end, buf)
+    end
+    local waited = vim.uv.now() - began
+    if waited >= timeout then
+      return cb(false, ("nothing applied: %s; run it again"):format(why))
+    end
+    if not asked and waited >= M.check_start_ms and not check.running(client.id) then
+      asked = true
+      client:notify("rust-analyzer/runFlycheck", { textDocument = { uri = uri } })
+    end
+    vim.defer_fn(poll, 50)
+  end
+  poll()
+end
+
+--- How long a save gets to start its own check before fix-all asks for one.
+M.check_start_ms = 1500
+
 --- Apply the preferred quick fixes of every trustworthy diagnostic of `buf` (see above) whose edit
 --- stays inside the buffer, as ONE text edit (one undo step). Identical fixes (rust-analyzer reports a
 --- hint diagnostic next to the warning) are applied once, overlapping ones are left for a second run.
@@ -457,7 +513,7 @@ end
 --- the fixes are being collected. cb({ applied, remaining, skipped, err? }): `skipped` counts the
 --- diagnostics left out because they describe the saved text and the buffer has unsaved changes.
 ---@param buf integer
----@param opts? { severity?: integer, wait_ms?: integer }
+---@param opts? { severity?: integer, wait_ms?: integer, check_ms?: integer }
 ---@param cb fun(res: { applied: integer, remaining: integer, skipped: integer, err?: string })
 function M.fix_all(buf, opts, cb)
   opts = opts or {}
@@ -477,51 +533,66 @@ function M.fix_all(buf, opts, cb)
     if not vim.api.nvim_buf_is_valid(buf) then
       return finish(0, "buffer is gone")
     end
-    local uri = vim.uri_from_bufnr(buf)
-    local tick = vim.api.nvim_buf_get_changedtick(buf)
-    local unsaved = vim.bo[buf].modified
-    local diags = {}
-    for _, d in ipairs(vim.diagnostic.get(buf)) do
-      if not opts.severity or d.severity <= opts.severity then
-        if unsaved and not NATIVE[d.source or ""] then
-          skipped = skipped + 1
-        else
-          diags[#diags + 1] = d
+    local function collect()
+      local uri = vim.uri_from_bufnr(buf)
+      local tick = vim.api.nvim_buf_get_changedtick(buf)
+      local unsaved = vim.bo[buf].modified
+      local diags = {}
+      for _, d in ipairs(vim.diagnostic.get(buf)) do
+        if not opts.severity or d.severity <= opts.severity then
+          if unsaved and not NATIVE[d.source or ""] then
+            skipped = skipped + 1
+          else
+            diags[#diags + 1] = d
+          end
         end
       end
-    end
-    if #diags == 0 then
-      return finish(0)
-    end
-    local client = ca.clients(buf)[1]
-    local enc = client and client.offset_encoding or "utf-16"
-    local pending, picked, failed = #diags, {}, nil
-    local function one_done()
-      pending = pending - 1
-      if pending > 0 then
-        return
+      if #diags == 0 then
+        return finish(0)
       end
-      if not vim.api.nvim_buf_is_valid(buf) or vim.api.nvim_buf_get_changedtick(buf) ~= tick then
-        return finish(0, "the buffer changed while the fixes were collected; run it again")
-      end
-      M._apply_round(buf, uri, picked, failed, finish)
-    end
-    for _, d in ipairs(diags) do
-      local range = { start = { d.lnum, d.col }, ["end"] = { d.end_lnum or d.lnum, d.end_col or d.col } }
-      ca.request(buf, range, { diagnostics = { fresh(d, buf, enc) }, only = { "quickfix" } }, function(list, errs)
-        failed = failed or (errs and #list == 0 and errs[1] and errs[1].message) or nil
-        local pref = vim.tbl_filter(function(a)
-          return a.is_preferred
-        end, list or {})
-        if #pref == 0 then
-          return one_done()
+      local client = ca.clients(buf)[1]
+      local enc = client and client.offset_encoding or "utf-16"
+      local pending, picked, failed = #diags, {}, nil
+      local function one_done()
+        pending = pending - 1
+        if pending > 0 then
+          return
         end
-        ca.resolve_async(pref[1], function(r)
-          picked[#picked + 1] = r
-          one_done()
+        if not vim.api.nvim_buf_is_valid(buf) or vim.api.nvim_buf_get_changedtick(buf) ~= tick then
+          return finish(0, "the buffer changed while the fixes were collected; run it again")
+        end
+        M._apply_round(buf, uri, picked, failed, finish)
+      end
+      for _, d in ipairs(diags) do
+        local range = { start = { d.lnum, d.col }, ["end"] = { d.end_lnum or d.lnum, d.end_col or d.col } }
+        local params = { diagnostics = { fresh(d, buf, enc) }, only = { "quickfix" }, quiet = true }
+        ca.request(buf, range, params, function(list, errs)
+          failed = failed or (errs and #list == 0 and errs[1] and errs[1].message) or nil
+          local pref = vim.tbl_filter(function(a)
+            return a.is_preferred
+          end, list or {})
+          if #pref == 0 then
+            return one_done()
+          end
+          ca.resolve_async(pref[1], function(r)
+            picked[#picked + 1] = r
+            one_done()
+          end)
         end)
-      end)
+      end
     end
+    -- a changed file the editor has not noticed yet is read in first
+    pcall(vim.cmd, "silent! checktime " .. buf)
+    local client = ca.clients(buf)[1]
+    if not needs_check(client, buf) then
+      return collect()
+    end
+    await_check(client, buf, opts.check_ms or 60000, function(ok, why)
+      if not ok then
+        return finish(0, why)
+      end
+      collect()
+    end)
   end)
 end
 
@@ -529,13 +600,13 @@ end
 function M._apply_round(buf, uri, actions, failed, cb)
   local chosen, merged = {}, {}
   for _, a in ipairs(actions) do
-    local edits = a and buffer_edits(a, uri)
+    local edits = a and guard.unchanged(a, buf) and buffer_edits(a, uri)
     if edits then
       local dup, clash = false, false
       for _, c in ipairs(chosen) do
         if same_edits(c, edits) then
           dup = true
-        elseif overlap(c, edits) then
+        elseif ca.overlap(c, edits) then
           clash = true
         end
       end

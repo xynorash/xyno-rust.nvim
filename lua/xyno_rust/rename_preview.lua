@@ -15,6 +15,7 @@
 -- inc-rename (a live preview in the buffer) is still the better tool for a rename inside one file;
 -- this is for "what exactly will change in the other files".
 local am = require("xyno_rust.action_menu")
+local guard = require("xyno_rust.edit_guard")
 local txn = require("xyno_rust.rename_txn")
 
 local M = {}
@@ -225,7 +226,10 @@ function M.combine(items)
       elseif dc.textDocument and dc.edits then
         local edits = ticked(dc.edits)
         if #edits > 0 then
-          table.insert(out.documentChanges, { textDocument = dc.textDocument, edits = edits })
+          -- the preview compares the texts themselves before applying: the server's version number
+          -- would only make Neovim skip one file of the rename after an edit and its undo
+          local doc = { uri = dc.textDocument.uri, version = vim.NIL }
+          table.insert(out.documentChanges, { textDocument = doc, edits = edits })
         end
       end
     end
@@ -272,6 +276,10 @@ end
 --- Show the preview. opts.pick (specs): function(items, preview_opts) instead of the tab.
 function M.preview(edit, enc, name, opts)
   opts = opts or {}
+  local fits, why = guard.verify(edit)
+  if not fits then
+    return guard.refused(why)
+  end
   local items = M.items(edit, enc)
   if #items == 0 then
     return vim.notify("xyno-rust: the rename changes nothing", vim.log.levels.INFO)
@@ -358,6 +366,7 @@ function M.rename(new, opts)
       return
     end
     params.newName = name
+    local asked = guard.snapshot() -- the server computes the edit from this text
     client:request("textDocument/rename", params, function(err, edit)
       vim.schedule(function()
         if err then
@@ -366,7 +375,7 @@ function M.rename(new, opts)
         if not edit then
           return vim.notify("xyno-rust: nothing to rename here", vim.log.levels.INFO)
         end
-        M.preview(edit, enc, name, opts)
+        M.preview(guard.stamp(edit, asked), enc, name, opts)
       end)
     end, buf)
   end
