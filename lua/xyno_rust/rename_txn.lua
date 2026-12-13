@@ -133,6 +133,19 @@ local function separate_undo_block(buf)
   vim.bo[buf].undolevels = vim.bo[buf].undolevels
 end
 
+--- The loaded file buffers under `old` (a file or a directory), with the names a move to `new` gives them.
+local function buffers_under(old, new)
+  local out = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.fs.normalize(vim.api.nvim_buf_get_name(buf))
+    local under = name == old or vim.startswith(name, old .. "/")
+    if under and vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" then
+      out[#out + 1] = { buf = buf, from = name, to = new .. name:sub(#old + 1) }
+    end
+  end
+  return out
+end
+
 --- Move `buf` (the file `from`) to `to` when the file moved there and the buffer did not follow. Neovim's own
 --- rename leaves it behind on Windows (vim.lsp.util.rename, 0.12 and 0.13, splits fs_realpath's backslashed
 --- path at "/" and finds no buffer under it), and its next :write would bring the old file back.
@@ -257,18 +270,11 @@ function M.apply(edit, enc, opts)
     end
   end
 
-  -- the open buffers of everything a rename op moves, with the names they should get
+  -- the open buffers of everything a rename op moves
   local moving = {}
   for _, rec in ipairs(txn.ops) do
     if rec.old then
-      local old = real(rec.old)
-      for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-        local name = vim.fs.normalize(vim.api.nvim_buf_get_name(buf))
-        local under = name == old or vim.startswith(name, old .. "/")
-        if under and vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" then
-          moving[#moving + 1] = { buf = buf, from = name, to = rec.new .. name:sub(#old + 1) }
-        end
-      end
+      vim.list_extend(moving, buffers_under(real(rec.old), rec.new))
     end
   end
 
@@ -390,8 +396,12 @@ local function move_file(from, to)
     notify(("%s was not moved back to %s: it is not as the rename left it"):format(from, to), vim.log.levels.WARN)
     return false
   end
+  local moving = buffers_under(real(from), vim.fs.normalize(to))
   quietly(function()
     vim.lsp.util.rename(from, to)
+    for _, m in ipairs(moving) do
+      M.follow(m.buf, m.from, m.to)
+    end
   end)
   return exists(to) and not exists(from)
 end
