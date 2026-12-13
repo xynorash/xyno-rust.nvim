@@ -8,6 +8,7 @@
 --
 -- action = { title, kind, is_preferred, edit, command, data, raw, client_id,
 --            client_name, bufnr }
+local uri_of = require("xyno_rust.uri")
 local guard = require("xyno_rust.edit_guard")
 
 local M = {}
@@ -117,7 +118,7 @@ function M.request(bufnr, range, opts, cb)
       diags[#diags + 1] = lsp_diagnostic(bufnr, d, enc)
     end
     local params = {
-      textDocument = { uri = vim.uri_from_bufnr(bufnr) },
+      textDocument = { uri = uri_of.from_buf(bufnr) },
       range = { start = lsp_pos(bufnr, from, enc), ["end"] = lsp_pos(bufnr, to, enc) },
       context = {
         diagnostics = diags,

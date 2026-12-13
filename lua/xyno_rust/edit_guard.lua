@@ -14,6 +14,7 @@
 --   * compiler quick fixes that do not provably belong to the current text are not handed out
 --   * apply_workspace_edit refuses, as a whole, an edit one of whose files changed since its stamp or
 --     does not have the version the server named
+local uri_of = require("xyno_rust.uri")
 local check = require("xyno_rust.check_state")
 
 local M = {}
@@ -109,7 +110,7 @@ function M.verify(edit)
     end
   end
   for _, c in ipairs(M.touched(edit)) do
-    local path = vim.uri_to_fname(c.uri)
+    local path = uri_of.to_fname(c.uri)
     local buf = check.buffer_of(path)
     local name = vim.fn.fnamemodify(path, ":~:.")
     if buf then
@@ -174,7 +175,7 @@ function M.stale(client, a)
     return nil
   end
   for _, c in ipairs(M.touched(a.edit)) do
-    local path = vim.uri_to_fname(c.uri)
+    local path = uri_of.to_fname(c.uri)
     local fresh = client.name == "bacon_ls" and check.fresh_bacon or check.fresh
     local ok, why = fresh(client.id, path)
     if not ok then
@@ -202,7 +203,7 @@ function M.stale(client, a)
     end
   end
   for _, d in ipairs(client.name == "bacon_ls" and a.diagnostics or {}) do
-    local buf = check.buffer_of(vim.uri_to_fname(M.touched(a.edit)[1].uri))
+    local buf = check.buffer_of(uri_of.to_fname(M.touched(a.edit)[1].uri))
     if buf and check.contradicts(buf, d.message) then
       return "clippy saw another text"
     end

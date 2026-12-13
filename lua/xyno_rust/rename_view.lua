@@ -4,6 +4,7 @@
 --   <Space> <Tab> x   tick / untick the edit, file or move          a    all / none
 --   h l za            fold / unfold a file                          ]f [f  next / previous file
 --   <CR>              apply what is ticked                          q <Esc>  discard
+local uri_of = require("xyno_rust.uri")
 local M = {}
 
 M.WIDE = 100 -- from this many columns the two versions stand side by side
@@ -336,7 +337,7 @@ function M.open(popts, enc)
       return
     end
     local key = uri .. "\0" .. #edits .. "\0" .. tostring(move and move.excluded) .. "\0" .. vim.inspect(edits)
-    local path = vim.uri_to_fname(uri)
+    local path = uri_of.to_fname(uri)
     local label = rp.rel(uri)
     local after = label
     if move then

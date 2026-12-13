@@ -10,6 +10,7 @@
 -- needs to fill the edit in): the edit is applied to a scratch copy of every file it touches and the
 -- two texts are diffed, so what you see is what applying would do. An action that only runs a command
 -- (no text edit) says so instead of showing a diff.
+local uri_of = require("xyno_rust.uri")
 local ca = require("xyno_rust.code_actions")
 local check = require("xyno_rust.check_state")
 local guard = require("xyno_rust.edit_guard")
@@ -50,11 +51,11 @@ end
 
 --- The lines of a file as it is now: the buffer when it is loaded, else the file ('' for a new file).
 local function current_lines(uri)
-  local buf = vim.uri_to_bufnr(uri)
+  local buf = uri_of.to_buf(uri)
   if vim.api.nvim_buf_is_loaded(buf) then
     return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   end
-  local ok, lines = pcall(vim.fn.readfile, vim.uri_to_fname(uri))
+  local ok, lines = pcall(vim.fn.readfile, uri_of.to_fname(uri))
   return ok and lines or {}
 end
 
@@ -101,11 +102,11 @@ function M.edit_diff(edit, enc)
   end
   for _, dc in ipairs(edit.documentChanges or {}) do
     if dc.kind == "create" then
-      out[#out + 1] = "create " .. rel(vim.uri_to_fname(dc.uri))
+      out[#out + 1] = "create " .. rel(uri_of.to_fname(dc.uri))
     elseif dc.kind == "rename" then
-      out[#out + 1] = ("rename %s -> %s"):format(rel(vim.uri_to_fname(dc.oldUri)), rel(vim.uri_to_fname(dc.newUri)))
+      out[#out + 1] = ("rename %s -> %s"):format(rel(uri_of.to_fname(dc.oldUri)), rel(uri_of.to_fname(dc.newUri)))
     elseif dc.kind == "delete" then
-      out[#out + 1] = "delete " .. rel(vim.uri_to_fname(dc.uri))
+      out[#out + 1] = "delete " .. rel(uri_of.to_fname(dc.uri))
     elseif dc.textDocument and dc.edits then
       add(dc.textDocument.uri, dc.edits)
     end
@@ -117,7 +118,7 @@ function M.edit_diff(edit, enc)
   for _, uri in ipairs(order) do
     local old = current_lines(uri)
     local ok, new = pcall(apply_to_lines, old, per_file[uri], enc)
-    local name = rel(vim.uri_to_fname(uri))
+    local name = rel(uri_of.to_fname(uri))
     if not ok then
       out[#out + 1] = ("(%s: the edit does not fit the file: %s)"):format(name, tostring(new))
     else
@@ -473,7 +474,7 @@ end
 --- (auto-save, a change on disk, checkOnSave off) it is asked for.
 local function await_check(client, buf, timeout, cb)
   local path = vim.api.nvim_buf_get_name(buf)
-  local uri = vim.uri_from_bufnr(buf)
+  local uri = uri_of.from_buf(buf)
   local text = check.generation(buf)
   local began, asked = vim.uv.now(), false
   vim.notify("xyno-rust: fix all: waiting for cargo check to read the saved text ...", vim.log.levels.INFO)
@@ -534,7 +535,7 @@ function M.fix_all(buf, opts, cb)
       return finish(0, "buffer is gone")
     end
     local function collect()
-      local uri = vim.uri_from_bufnr(buf)
+      local uri = uri_of.from_buf(buf)
       local tick = vim.api.nvim_buf_get_changedtick(buf)
       local unsaved = vim.bo[buf].modified
       local diags = {}

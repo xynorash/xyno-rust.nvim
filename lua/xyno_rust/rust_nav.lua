@@ -1,4 +1,5 @@
 -- Rust navigation helpers that rust-analyzer has no single request for.
+local uri_of = require("xyno_rust.uri")
 local M = {}
 
 local function ra_client(buf)
@@ -137,7 +138,7 @@ function M.group_usages(locs, lines_of, rel)
   for _, l in ipairs(locs) do
     local uri = l.uri or l.targetUri
     local range = l.range or l.targetSelectionRange
-    local path = rel(vim.uri_to_fname(uri))
+    local path = rel(uri_of.to_fname(uri))
     local text = (lines_of(uri)[range.start.line + 1] or "")
     local g = M.usage_group("/" .. path, text)
     counts[g] = counts[g] + 1
@@ -185,11 +186,11 @@ function M.request_references(buf, client, cb)
 end
 
 function M.file_lines(uri)
-  local b = vim.uri_to_bufnr(uri)
+  local b = uri_of.to_buf(uri)
   if vim.api.nvim_buf_is_loaded(b) then
     return vim.api.nvim_buf_get_lines(b, 0, -1, false)
   end
-  local ok, lines = pcall(vim.fn.readfile, vim.uri_to_fname(uri))
+  local ok, lines = pcall(vim.fn.readfile, uri_of.to_fname(uri))
   return ok and lines or {}
 end
 
@@ -217,7 +218,7 @@ function M.all_usages(opts)
         return p:sub(1, #cwd + 1) == cwd .. "/" and p:sub(#cwd + 2) or p
       end)
       for _, it in ipairs(items) do
-        it.file = vim.uri_to_fname(it.uri)
+        it.file = uri_of.to_fname(it.uri)
         it.pos = { it.lnum, it.col }
         it.line_text = it.text
         it.text = ("%s %s:%d %s"):format(it.group, it.path, it.lnum, it.line_text)

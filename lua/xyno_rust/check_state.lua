@@ -12,6 +12,7 @@
 --     the newest finished check STARTED after the file last changed
 --   * bacon-ls (checks the buffers): nothing was typed since it last reported
 -- and in both cases the source lines the compiler quoted must still be the buffer's lines.
+local uri_of = require("xyno_rust.uri")
 local M = {}
 
 ---@type table<integer, { active: table<string, number>, last: number?, gens: table<integer, integer>?, begin_gens: table<integer, integer>?, published: table<integer, integer> }>
@@ -145,7 +146,7 @@ end
 
 --- A publishDiagnostics of client `id` arrived for `uri`: note how far the buffer's text had got.
 function M.published(id, uri)
-  local ok, path = pcall(vim.uri_to_fname, uri)
+  local ok, path = pcall(uri_of.to_fname, uri)
   local buf = ok and M.buffer_of(path)
   if buf then
     st(id).published[buf] = M.generation(buf)

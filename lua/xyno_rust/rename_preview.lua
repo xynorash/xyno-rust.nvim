@@ -14,6 +14,7 @@
 -- code not compiling (the message says how much was left out).
 -- inc-rename (a live preview in the buffer) is still the better tool for a rename inside one file;
 -- this is for "what exactly will change in the other files".
+local uri_of = require("xyno_rust.uri")
 local am = require("xyno_rust.action_menu")
 local guard = require("xyno_rust.edit_guard")
 local txn = require("xyno_rust.rename_txn")
@@ -52,7 +53,7 @@ function M.split(edit)
 end
 
 local function rel(uri)
-  local p = vim.fs.normalize(vim.uri_to_fname(uri))
+  local p = vim.fs.normalize(uri_of.to_fname(uri))
   local cwd = vim.fs.normalize(vim.fn.getcwd())
   local real = vim.uv.fs_realpath(cwd)
   for _, c in ipairs({ cwd, real and vim.fs.normalize(real) or cwd }) do
@@ -66,11 +67,11 @@ M.rel = rel
 
 --- The lines of a file as it is now (buffer when loaded, else disk).
 local function current_lines(uri)
-  local buf = vim.fn.bufnr(vim.uri_to_fname(uri))
+  local buf = vim.fn.bufnr(uri_of.to_fname(uri))
   if buf > 0 and vim.api.nvim_buf_is_loaded(buf) then
     return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   end
-  local ok, lines = pcall(vim.fn.readfile, vim.uri_to_fname(uri))
+  local ok, lines = pcall(vim.fn.readfile, uri_of.to_fname(uri))
   return ok and lines or {}
 end
 M.current_lines = current_lines
@@ -265,7 +266,7 @@ function M.apply(edit, enc)
 end
 
 local function stamp(uri)
-  local path = vim.uri_to_fname(uri)
+  local path = uri_of.to_fname(uri)
   local buf = vim.fn.bufnr(path)
   if buf > 0 and vim.api.nvim_buf_is_loaded(buf) then
     return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
