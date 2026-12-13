@@ -634,6 +634,25 @@ describe("grouped usages while rust-analyzer is still loading", function()
       return got
     end
     H.match(title(), "still loading: may be incomplete", true)
+    -- the side-by-side layout is forced only in a wide editor
+    local columns = vim.o.columns
+    local function layout()
+      local got
+      N.all_usages({
+        pick = function(_, popts)
+          got = { layout = popts.layout }
+        end,
+      })
+      H.wait_for(function()
+        return got
+      end, 3000, "picker")
+      return got.layout
+    end
+    vim.o.columns = 93
+    H.is_nil(layout())
+    vim.o.columns = 160
+    H.eq("default", layout().preset)
+    vim.o.columns = columns
     loading = false
     H.not_ok(title():find("loading", 1, true))
     vim.api.nvim_buf_delete(buf, { force = true })

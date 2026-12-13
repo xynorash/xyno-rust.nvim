@@ -335,7 +335,9 @@ local function show(res, declarations, word, encoding, opts)
       }
     end,
     preview = "file",
-    layout = { preset = "default", preview = true },
+    -- side by side only where there is room for it: at 93 columns it cut the paths and the title. Narrower, the
+    -- picker's own configuration decides (snacks' default stacks the preview under the list).
+    layout = vim.o.columns >= 120 and { preset = "default", preview = true } or nil,
     actions = { xyno_toggle_tests = toggle("tests"), xyno_toggle_imports = toggle("import") },
     win = { input = { keys = keys }, list = { keys = keys } },
   }
