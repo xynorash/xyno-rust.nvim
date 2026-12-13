@@ -391,6 +391,43 @@ describe("code_actions module", function()
   end)
 end)
 
+describe("bacon-ls fixes (made from the ranges of the diagnostics sent back to it)", function()
+  it("are offered for the text clippy saw and not after typing", function()
+    open(nil, { name = "bacon_ls" })
+    ra.answers["textDocument/codeAction"] = function(params, reply)
+      local out = {}
+      for _, d in ipairs(params.context.diagnostics) do
+        out[#out + 1] = {
+          title = "Remove",
+          kind = "quickfix",
+          diagnostics = { d },
+          edit = { changes = { [ra.uri] = { { range = d.range, newText = "" } } } },
+        }
+      end
+      reply(out)
+    end
+    local diag = fake.compile(lines())[1].diagnostic
+    diag.message = diag.data.rendered -- bacon-ls sends the rendered text as the message
+    diag.data = nil
+    ra:publish({ diag })
+    settle()
+    local function offered()
+      local res = ra.client:request_sync("textDocument/codeAction", {
+        textDocument = { uri = ra.uri },
+        range = diag.range,
+        context = { diagnostics = { diag }, triggerKind = 2 },
+      }, 5000, buf)
+      return #res.result
+    end
+    H.eq(1, offered())
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "// typed" })
+    H.eq(0, offered(), "the ranges are the old text's")
+    ra:publish({ diag }) -- a run that had started before the keystroke reports late
+    settle()
+    H.eq(0, offered(), "it quotes a line that is not there")
+  end)
+end)
+
 describe("restart supervision of a server Neovim stops", function()
   -- `:lsp restart` (a saved Cargo.toml does one) terminates a server that has not finished initialising:
   -- it exits with signal 15, which counted as a crash; after three the supervisor gave up
