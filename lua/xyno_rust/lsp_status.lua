@@ -230,7 +230,7 @@ end
 local function ra_idle(root)
   local any = false
   for _, c in ipairs(vim.lsp.get_clients({ name = "rust-analyzer" })) do
-    local r = require("xyno_rust.fsutil").slash(c.config and c.config.root_dir)
+    local r = require("xyno_rust.rust_context").canon(c.config and c.config.root_dir)
     if not r or root:sub(1, #r + 1) == r .. "/" or r:sub(1, #root + 1) == root .. "/" or r == root then
       any = true
       if state[c.id] == nil or state[c.id].quiescent ~= true then
@@ -253,6 +253,7 @@ end
 --- Ends the pending resolution of `root` (all of them without argument) and closes its timers.
 function M.deps_clear(root)
   if root then
+    root = require("xyno_rust.rust_context").canon(root)
     stop_timers(deps[root])
     deps[root] = nil
   else
@@ -271,6 +272,7 @@ end
 ---@param root string workspace root
 ---@param buf integer? the manifest buffer (its wipe ends the wait)
 function M.deps_begin(root, buf)
+  root = require("xyno_rust.rust_context").canon(root) -- one key, one spelling to compare names with
   local token = {}
   local busy = false
   for _, c in ipairs(vim.lsp.get_clients({ name = "rust-analyzer" })) do
@@ -302,7 +304,7 @@ function M.deps(bufnr)
   if next(deps) == nil then
     return nil
   end
-  local name = require("xyno_rust.fsutil").slash(vim.api.nvim_buf_get_name(bufnr or 0))
+  local name = require("xyno_rust.rust_context").canon(vim.api.nvim_buf_get_name(bufnr or 0))
   for root in pairs(deps) do
     if name:sub(1, #root + 1) == root .. "/" then
       return "deps resolving"
@@ -314,7 +316,7 @@ end
 --- rust-analyzer reported its status: ends the waits it has finished.
 local function deps_status(client, quiescent)
   for root, d in pairs(deps) do
-    local r = require("xyno_rust.fsutil").slash(client.config and client.config.root_dir)
+    local r = require("xyno_rust.rust_context").canon(client.config and client.config.root_dir)
     if not r or root:sub(1, #r + 1) == r .. "/" or r:sub(1, #root + 1) == root .. "/" or r == root then
       if quiescent == false then
         d.busy = true
