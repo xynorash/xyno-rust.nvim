@@ -309,9 +309,15 @@ for i = 1, 15 do
 end
 ]]):format(H.repo)
         )
+        -- Neovim's own first start creates these, and its mkdir(.., "p") fails with E739 when another
+        -- instance creates them at the same moment: that race is not what is measured here
+        for _, d in ipairs({ "/nvim/logs", "/nvim-data/logs" }) do
+          vim.fn.mkdir(state .. d, "p")
+        end
         local jobs = {}
         for id = 1, 8 do
-          jobs[id] = vim.system({ vim.fn.exepath("nvim"), "--headless", "-u", "NONE", "-l", script, tostring(id) }, {
+          -- the binary under test, not whatever `nvim` is first on PATH
+          jobs[id] = vim.system({ vim.v.progpath, "--headless", "-u", "NONE", "-l", script, tostring(id) }, {
             env = {
               XDG_STATE_HOME = state,
               XDG_CONFIG_HOME = state,
