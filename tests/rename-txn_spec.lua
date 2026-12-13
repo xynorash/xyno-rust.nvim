@@ -85,6 +85,29 @@ describe("module rename: text edits and the file move", function()
     H.ok(disk(dir, "src/util.rs"), "u in the moved file (which had no text edit) undoes the rename too")
   end)
 
+  it("a buffer Neovim leaves under the old name follows its moved file (what 0.12 and 0.13 do on Windows)", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/util.rs"))
+    local util = vim.api.nvim_get_current_buf()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    -- apply the texts with Neovim, but move the file behind its back
+    local moved = edit.documentChanges[3]
+    require("xyno_rust.rename_txn").apply(edit, "utf-16", {
+      apply = function(e, enc)
+        local texts = vim.tbl_filter(function(c)
+          return not c.kind
+        end, e.documentChanges)
+        vim.lsp.util.apply_workspace_edit({ documentChanges = texts }, enc)
+        assert(vim.uv.fs_rename(vim.uri_to_fname(moved.oldUri), vim.uri_to_fname(moved.newUri)))
+      end,
+    })
+    H.eq(vim.uv.fs_realpath(dir) .. "/src/tools.rs", vim.api.nvim_buf_get_name(util))
+    vim.api.nvim_set_current_buf(util)
+    vim.cmd("write")
+    H.is_nil(disk(dir, "src/util.rs"), "a :write in it must not bring the old file back")
+    H.ok(disk(dir, "src/tools.rs"))
+  end)
+
   it("a file edited after the rename keeps its later edit and only loses the renamed places", function()
     local dir, edit = crate()
     vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/main.rs"))
