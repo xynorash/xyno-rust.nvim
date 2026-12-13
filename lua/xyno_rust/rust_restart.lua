@@ -132,7 +132,8 @@ end
 --- HEAD of the git repo holding `root`: the branch's commit, or the HEAD
 --- file itself when detached. nil outside a plain git directory.
 local function git_head(root)
-  local git = vim.fs.find(".git", { upward = true, path = root, type = "directory" })[1]
+  -- follow: Neovim 0.13 matches a symlinked .git as type "link", not "directory"
+  local git = vim.fs.find(".git", { upward = true, path = root, type = "directory", follow = true })[1]
   if not git then
     return nil
   end
