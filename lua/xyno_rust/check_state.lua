@@ -64,15 +64,21 @@ function M.generation(buf)
   return gens[buf]
 end
 
+--- One spelling of a path: Windows names a file in any case (the server's "c:" is the buffer's "C:").
+local function spelled(path)
+  path = vim.fs.normalize(path)
+  return vim.fn.has("win32") == 1 and path:lower() or path
+end
+
 --- The loaded buffer of `path`, or nil. (bufnr() takes a pattern, so names are compared.)
 function M.buffer_of(path)
-  local want = vim.fs.normalize(path)
-  local real = vim.fs.normalize(vim.uv.fs_realpath(path) or path)
+  local want = spelled(path)
+  local real = spelled(vim.uv.fs_realpath(path) or path)
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(b) then
       local name = vim.api.nvim_buf_get_name(b)
       if name ~= "" then
-        name = vim.fs.normalize(name)
+        name = spelled(name)
         if name == want or name == real then
           return b
         end

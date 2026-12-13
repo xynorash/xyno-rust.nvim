@@ -369,6 +369,27 @@ describe("Neovim's own code action and rename", function()
     H.eq(obefore, vim.api.nvim_buf_get_lines(ob, 0, -1, false))
   end)
 
+  it("finds the buffer of a file opened through a symlinked directory", function()
+    H.need_posix("symlinks without privileges")
+    local dir = H.tmpdir()
+    vim.fn.mkdir(dir .. "/real", "p")
+    vim.fn.writefile({ "fn a() {}" }, dir .. "/real/f.rs")
+    assert(vim.uv.fs_symlink(dir .. "/real", dir .. "/link"))
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/link/f.rs"))
+    local b = vim.api.nvim_get_current_buf()
+    local guard = require("xyno_rust.edit_guard")
+    local edit = guard.stamp({
+      changes = {
+        [vim.uri_from_fname(vim.uv.fs_realpath(dir .. "/real/f.rs"))] = {
+          { range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } }, newText = "x" },
+        },
+      },
+    })
+    H.eq(true, (guard.verify(edit)))
+    vim.api.nvim_buf_set_lines(b, 0, 0, false, { "// typed" })
+    H.eq(false, (guard.verify(edit)), "the typed text is seen")
+  end)
+
   it("drops the TextEdits of a move/join answer the text has outrun", function()
     open()
     local answer
