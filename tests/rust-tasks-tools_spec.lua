@@ -313,7 +313,6 @@ describe(":RustTargets items", function()
   end)
 
   it("the samply item builds with the profiling profile, then records the binary (shellescaped)", function()
-    H.need_posix("the samply item is `sh -c` on POSIX and a cmd.exe line on Windows")
     local opts, dir = targets_for_all(nil)
     local meta = vim.json.decode(
       vim
@@ -323,6 +322,14 @@ describe(":RustTargets items", function()
     local build =
       vim.list_extend({ "cargo", "build", "--profile", "profiling" }, require("xyno_rust.run_configs").PROFILING_FLAGS)
     vim.list_extend(build, { "-p", "rtt_all", "--bin", "tool", "--all-features" })
+    if H.is_win then -- no sh: the runner that takes the two commands as they are
+      local bin = meta.target_directory .. "/profiling/tool.exe"
+      H.eq(
+        require("xyno_rust.build_then").argv(build, { "samply", "record", bin }),
+        item(opts, "samply  bin tool (rtt_all)").cmd
+      )
+      return
+    end
     local expected = table.concat(vim.tbl_map(vim.fn.shellescape, build), " ")
       .. " && samply record "
       .. vim.fn.shellescape(meta.target_directory .. "/profiling/tool")
@@ -330,7 +337,6 @@ describe(":RustTargets items", function()
   end)
 
   it("the samply item shellescapes odd target directories and names", function()
-    H.need_posix("the samply item is `sh -c` on POSIX and a cmd.exe line on Windows")
     local dir = H.fixture("rust-tasks-tools-all")
     vim.cmd.cd(vim.fn.fnameescape(dir))
     H.open(dir .. "/src/main.rs")
@@ -344,6 +350,11 @@ describe(":RustTargets items", function()
     vim.cmd("RustTargets")
     H.drain()
     local cmd = item(cap.opts, "samply").cmd
+    if H.is_win then -- the odd names are whole arguments of the runner, nothing quotes them
+      H.eq(true, vim.tbl_contains(cmd, "my bin"))
+      H.eq({ "samply", "record", weird .. "/profiling/my bin.exe" }, vim.list_slice(cmd, #cmd - 2))
+      return
+    end
     H.eq("sh", cmd[1])
     H.eq("-c", cmd[2])
     H.has(cmd[3], "'my bin'")

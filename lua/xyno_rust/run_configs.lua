@@ -502,6 +502,9 @@ function M.build(cfg, ctx_flags, meta)
     if cfg.cmd ~= "run" or not cfg.bin then
       return nil, "profilers need a configuration that runs a binary (command run, a --bin target)"
     end
+    if cfg.profiler == "perf" and vim.fn.has("win32") == 1 then
+      return nil, "perf is a Linux tool: use the samply profiler on Windows"
+    end
     if cfg.profiler == "samply" or cfg.profiler == "perf" then
       local pkg
       for _, p in ipairs(meta and meta.packages or {}) do
@@ -531,7 +534,10 @@ function M.build(cfg, ctx_flags, meta)
       vim.list_extend(build, features)
       vim.list_extend(build, cargo_extra)
       if vim.fn.has("win32") == 1 then
-        return nil, cfg.profiler .. " from a run configuration needs a POSIX shell; use :RustTargets on Windows"
+        -- no POSIX shell: the same two steps through xyno_rust.build_then, still no shell and no quoting
+        local after = vim.list_extend({ "samply", "record", exe }, prog)
+        local argv = require("xyno_rust.build_then").argv(build, after)
+        return { argv = argv, env = cfg.env, tool = "samply", label = label }
       end
       local build_env = {}
       if cfg.profiler == "perf" then

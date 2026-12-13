@@ -278,6 +278,7 @@ xyno_rust.rust_context                                  *xyno_rust.rust_context*
 xyno_rust.rust_tasks                                      *xyno_rust.rust_tasks*
     targets()  tools()  new({name}?)  act_job()  doctests()
     samply_cmd({build}, {bin})       argv for "build, then samply record"
+                                     (no shell on Windows)
     target_items({root}, {meta})     the |:RustTargets| picker items
 
 xyno_rust.action_menu                                    *xyno_rust.action_menu*
