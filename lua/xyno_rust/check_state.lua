@@ -228,7 +228,11 @@ function M.fresh_bacon(id, path)
     return false, "clippy is still running"
   end
   local now = M.generation(buf)
-  if s.unsent[buf] or (s.published[buf] and s.published[buf] ~= now) or (s.gens and s.gens[buf] and s.gens[buf] ~= now) then
+  if
+    s.unsent[buf]
+    or (s.published[buf] and s.published[buf] ~= now)
+    or (s.gens and s.gens[buf] and s.gens[buf] ~= now)
+  then
     return false, "the text changed since clippy reported"
   end
   return true

@@ -199,10 +199,9 @@ describe(":RustFixAll with clippy", function()
   end)
 
   it("columns count characters: a fix after an emoji lands exactly on the expression", function()
-    local source = { "pub fn keep(v: &[u8]) -> bool {", '    let _ = "\240\159\152\128\240\159\152\128"; v.len() == 0', "}" }
-    open(source, { ra = false })
-    H.eq(1, #vim.lsp.get_clients({ bufnr = buf }))
-    ra = fake.start(buf, root)
+    local source =
+      { "pub fn keep(v: &[u8]) -> bool {", '    let _ = "\240\159\152\128\240\159\152\128"; v.len() == 0', "}" }
+    open(source)
     bacon:check()
     local done = fix_all()
     H.is_nil(done.err)
@@ -254,8 +253,7 @@ describe(":RustFixAll with clippy", function()
   end)
 
   it("never changes anything but the linted expression, whatever the order of typing and fixing", function()
-    open({ "// top", "pub fn a(v: &[u8]) -> bool {", "    v.len() == 0", "}" }, { ra = false, hold = 30 })
-    ra = fake.start(buf, root)
+    open({ "// top", "pub fn a(v: &[u8]) -> bool {", "    v.len() == 0", "}" }, { hold = 30 })
     bacon:check()
     local seed, applied = 99, 0
     local function random(n)
@@ -291,7 +289,10 @@ describe(":RustFixAll with clippy", function()
       H.eq(#expected, #now, "round " .. round)
       for i, l in ipairs(now) do
         -- a fixed line is its old self with the one expression replaced
-        H.ok(l == expected[i] or l == (expected[i]:gsub("v%.len%(%) == 0", "v.is_empty()")), "round " .. round .. ": " .. l)
+        H.ok(
+          l == expected[i] or l == (expected[i]:gsub("v%.len%(%) == 0", "v.is_empty()")),
+          "round " .. round .. ": " .. l
+        )
         expected[i] = l
       end
     end

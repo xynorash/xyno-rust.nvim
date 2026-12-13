@@ -373,11 +373,15 @@ end
 -- ------------------------------------------------------------------ fix all
 
 --- The text edits of a resolved action when it is safe to merge: only this buffer, no file operations,
---- no command. nil otherwise. (The file is compared, not the spelling of its URI: bacon-ls encodes its own.)
-local function buffer_edits(a, buf)
-  local function here(uri)
-    local ok, path = pcall(uri_of.to_fname, uri)
-    return ok and check.buffer_of(path) == buf
+--- no command. nil otherwise. (Another spelling of the buffer's URI counts: bacon-ls encodes its own.)
+local function buffer_edits(a, uri)
+  local function here(u)
+    if u == uri then
+      return true
+    end
+    local ok, path = pcall(uri_of.to_fname, u)
+    local ok2, own = pcall(uri_of.to_fname, uri)
+    return ok and ok2 and vim.fs.normalize(path) == vim.fs.normalize(own)
   end
   if not a.edit or (a.command and a.command.command) then
     return nil
@@ -667,7 +671,7 @@ function M.fix_all(buf, opts, cb)
         for i = 1, #jobs do
           vim.list_extend(ordered, picked[i] or {})
         end
-        M._apply_round(buf, ordered, failed, finish)
+        M._apply_round(buf, uri_of.from_buf(buf), ordered, failed, finish)
       end
       for i, job in ipairs(jobs) do
         local d, enc = job.d, job.client and job.client.offset_encoding or "utf-16"
@@ -682,9 +686,7 @@ function M.fix_all(buf, opts, cb)
           failed = failed or (errs and #list == 0 and errs[1] and errs[1].message) or nil
           if job.clippy then
             -- every fix bacon-ls offers is one the compiler marked machine-applicable
-            picked[i] = vim.tbl_map(function(a)
-              return { action = a, enc = enc, clippy = true }
-            end, list or {})
+            picked[i] = list
             return one_done()
           end
           local pref = vim.tbl_filter(function(a)
@@ -694,7 +696,7 @@ function M.fix_all(buf, opts, cb)
             return one_done()
           end
           ca.resolve_async(pref[1], function(r)
-            picked[i] = { { action = r, enc = enc } }
+            picked[i] = { r }
             one_done()
           end)
         end)
@@ -730,24 +732,26 @@ function M.fix_all(buf, opts, cb)
   end)
 end
 
---- Merge the edits of the picked actions (resolved) into one apply. cb(n_applied, err).
-function M._apply_round(buf, picked, failed, cb)
+--- Merge the edits of `actions` (resolved) into one apply. cb(n_applied, err).
+function M._apply_round(buf, uri, actions, failed, cb)
   local chosen, merged = {}, {}
-  for _, p in ipairs(picked) do
-    local a = p.action
-    local edits = a and guard.unchanged(a, buf) and buffer_edits(a, buf)
+  local rust = ca.clients(buf)[1]
+  for _, a in ipairs(actions) do
+    local edits = a and guard.unchanged(a, buf) and buffer_edits(a, uri)
     if edits then
-      edits = in_bytes(edits, buf, p.enc)
+      local client = a.client_id and vim.lsp.get_client_by_id(a.client_id) or rust
+      local clippy = a.client_name == "bacon_ls"
+      edits = in_bytes(edits, buf, client and client.offset_encoding or "utf-16")
       local dup, clash = false, false
       for _, c in ipairs(chosen) do
         if same_edits(c.edits, edits) then
           dup = true
-        elseif ca.overlap(c.edits, edits) or (c.clippy ~= p.clippy and touching(c.edits, edits)) then
+        elseif ca.overlap(c.edits, edits) or (c.clippy ~= clippy and touching(c.edits, edits)) then
           clash = true
         end
       end
       if not dup and not clash then
-        chosen[#chosen + 1] = { edits = edits, clippy = p.clippy }
+        chosen[#chosen + 1] = { edits = edits, clippy = clippy }
         vim.list_extend(merged, edits)
       end
     end
