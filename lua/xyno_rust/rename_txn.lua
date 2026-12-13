@@ -8,6 +8,11 @@
 --   * a file edited since keeps the later edit; only the places the edit changed are put back
 --   * file operations are reversed (a moved module is moved back, its buffer with it)
 -- Anything else is the stock `u` (or whatever `u` was mapped to before).
+-- Nothing written after the edit is destroyed: a created file that has content is not removed, a path
+-- that exists again is not overwritten, a changed file is not deleted.
+local guard = require("xyno_rust.edit_guard")
+local check = require("xyno_rust.check_state")
+
 local M = {}
 
 M.stack = {} ---@type table[] newest last
@@ -106,9 +111,22 @@ local function byte_range(lines, range, enc)
 end
 M.byte_range = byte_range
 
-local function write(buf)
+local function read_file(p)
+  local f = io.open(p, "rb")
+  if not f then
+    return nil
+  end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
+
+--- `created`: the file was made by the edit itself, after its buffer was loaded; a plain :write then
+--- refuses (E13, "File exists") and the new file stayed empty on disk.
+local function write(buf, created)
   local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
-    vim.cmd("silent keepalt write")
+    local bang = created and read_file(vim.api.nvim_buf_get_name(buf)) == ""
+    vim.cmd(bang and "silent keepalt write!" or "silent keepalt write")
   end)
   if not ok then
     notify(("could not write %s: %s"):format(vim.api.nvim_buf_get_name(buf), err), vim.log.levels.WARN)
@@ -144,6 +162,11 @@ end
 function M.apply(edit, enc, opts)
   opts = opts or {}
   enc = enc or "utf-16"
+  local fits, why = guard.verify(edit)
+  if not fits then
+    guard.refused(why)
+    return nil
+  end
   edit = vim.deepcopy(edit)
   local changes = M.changes(edit)
   local txn = { entries = {}, ops = {}, undone = false }
@@ -251,11 +274,18 @@ function M.apply(edit, enc, opts)
     end
   end
 
+  local created = {}
+  for _, rec in ipairs(txn.ops) do
+    if rec.op.kind == "create" and rec.done then
+      created[real(path_of(rec.op.uri))] = true
+    end
+  end
+
   for _, e in ipairs(txn.entries) do
     if vim.api.nvim_buf_is_loaded(e.buf) then
       local changed = not vim.deep_equal(lines_of(e.buf), e.before_lines)
       if changed and opts.save ~= false and not e.was_modified and vim.bo[e.buf].buftype == "" then
-        e.saved = write(e.buf)
+        e.saved = write(e.buf, created[real(vim.api.nvim_buf_get_name(e.buf))])
       end
       e.path = vim.api.nvim_buf_get_name(e.buf) -- where it is after the edit (and its file moves)
       e.after_lines = lines_of(e.buf)
@@ -374,15 +404,18 @@ local function move_ops(txn, forward)
             vim.fn.mkdir(vim.fs.dirname(p), "p")
             io.open(p, "w"):close()
           end
-        else
-          ok = os.remove(p) ~= nil
+        elseif exists(p) then
+          -- only the file as the edit left it before the text went in: empty
+          local buf = check.buffer_of(p)
+          local text = (read_file(p) or "") .. (buf and table.concat(lines_of(buf)) or "")
+          ok = text:match("^%s*$") ~= nil and os.remove(p) ~= nil
         end
       elseif rec.op.kind == "delete" then
         local p = path_of(rec.op.uri)
         if forward then
-          ok = os.remove(p) ~= nil
+          ok = read_file(p) == rec.content and os.remove(p) ~= nil
         else
-          local f = io.open(p, "wb")
+          local f = not exists(p) and io.open(p, "wb")
           if f then
             f:write(rec.content)
             f:close()
