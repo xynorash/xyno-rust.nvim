@@ -78,12 +78,14 @@ local function section_tools()
     exe(t[1], { used_by = t[2] })
   end
   if vim.fn.has("linux") == 1 then
-    exe("perf", { used_by = ":RustProfile record" })
-    local ok, why = require("xyno_rust.profile_record").check()
-    if ok then
-      health.ok(":RustProfile record can record (perf, kernel.perf_event_paranoid allows it)")
-    else
-      health.warn(":RustProfile record: " .. why)
+    if exe("perf", { used_by = ":RustProfile record" }) then
+      local ok, why = require("xyno_rust.profile_record").check()
+      if ok then
+        health.ok(":RustProfile record can record (perf, kernel.perf_event_paranoid allows it)")
+      else
+        -- how this machine is set up, not a fault of the plugin: nothing to warn about
+        health.info(":RustProfile record: " .. why)
+      end
     end
   end
   local snacks = rawget(_G, "Snacks")

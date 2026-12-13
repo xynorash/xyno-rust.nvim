@@ -282,3 +282,40 @@ describe(":RustProfile stop, and the view afterwards", function()
     H.is_nil(Rec.running)
   end)
 end)
+
+describe(":checkhealth on a kernel that forbids perf", function()
+  it("names the sysctl as information, not as a warning about this plugin", function()
+    local Rec = require("xyno_rust.profile_record")
+    if vim.fn.executable("perf") ~= 1 then
+      H.skip_file("perf is not installed: the line under test is only printed with perf")
+    end
+    local file = H.tmpdir() .. "/paranoid"
+    vim.fn.writefile({ "4" }, file)
+    local orig_file, orig = Rec.PARANOID_FILE, {}
+    Rec.PARANOID_FILE = file
+    local said = {}
+    for _, level in ipairs({ "start", "ok", "info", "warn", "error" }) do
+      orig[level] = vim.health[level]
+      vim.health[level] = function(msg)
+        said[#said + 1] = { level, msg }
+      end
+    end
+    local ok, err = pcall(function()
+      require("xyno_rust.healthcheck").check()
+    end)
+    for level, fn in pairs(orig) do
+      vim.health[level] = fn
+    end
+    Rec.PARANOID_FILE = orig_file
+    H.ok(ok, err)
+    local line
+    for _, s in ipairs(said) do
+      if s[2]:find("perf_event_paranoid", 1, true) then
+        line = s
+      end
+    end
+    H.ok(line, vim.inspect(said))
+    H.eq("info", line[1])
+    H.match(line[2], "sudo sysctl kernel.perf_event_paranoid=2", true)
+  end)
+end)
