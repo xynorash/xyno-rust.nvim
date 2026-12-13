@@ -229,15 +229,30 @@ describe("view", function()
   it("perf.data is converted with `perf script` only after trust; a fake perf proves the call", function()
     local d = H.tmpdir()
     vim.fn.mkdir(d .. "/bin", "p")
-    local fake = d .. "/bin/perf"
-    vim.fn.writefile({ "#!/bin/sh", 'echo "$@" > ' .. d .. "/args", "cat " .. fx .. "/perf.script" }, fake)
-    vim.fn.setfperm(fake, "rwxr-xr-x")
+    if H.is_win then
+      -- a process is started by its .exe there (libuv knows no sh or .cmd): build the stand-in
+      H.need_rust()
+      local src = d .. "/perf.rs"
+      vim.fn.writefile({
+        "fn main() {",
+        "    let args: Vec<String> = std::env::args().skip(1).collect();",
+        ('    std::fs::write(r"%s/args", args.join(" ")).unwrap();'):format(d),
+        ('    print!("{}", std::fs::read_to_string(r"%s/perf.script").unwrap());'):format(fx),
+        "}",
+      }, src)
+      local built = vim.system({ "rustc", "-o", d .. "/bin/perf.exe", src }, { text = true }):wait(120000)
+      H.eq(0, built.code, built.stderr)
+    else
+      local fake = d .. "/bin/perf"
+      vim.fn.writefile({ "#!/bin/sh", 'echo "$@" > ' .. d .. "/args", "cat " .. fx .. "/perf.script" }, fake)
+      vim.fn.setfperm(fake, "rwxr-xr-x")
+    end
     local data = d .. "/perf.data"
     local fd = io.open(data, "wb")
     fd:write("PERFILE2" .. ("\0"):rep(64))
     fd:close()
     local old_path = vim.env.PATH
-    vim.env.PATH = d .. "/bin:" .. old_path
+    vim.env.PATH = d .. "/bin" .. (H.is_win and ";" or ":") .. old_path
     local trust = require("xyno_rust.trust")
     local orig = trust.require
     local asked
