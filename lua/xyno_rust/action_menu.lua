@@ -367,6 +367,17 @@ end
 
 --- The text edits of a resolved action when it is safe to merge: only this buffer, no file operations,
 --- no command. nil otherwise.
+--- Whether the server's URI `u` names the file of `uri`. rust-analyzer writes a URI its own way (on Windows the
+--- drive letter in lower case) where Neovim keeps the buffer's spelling: the file decides, not the strings.
+local function same_file(u, uri)
+  if u == uri then
+    return true
+  end
+  local to_fname = vim.uri and vim.uri.to_fname or vim.uri_to_fname -- 0.13 deprecates vim.uri_*
+  local pathid = require("xyno_rust.pathid")
+  return pathid.real(to_fname(u)) == pathid.real(to_fname(uri))
+end
+
 local function buffer_edits(a, uri)
   if not a.edit or (a.command and a.command.command) then
     return nil
@@ -374,13 +385,13 @@ local function buffer_edits(a, uri)
   local edit = M.plain_edit(a.edit)
   local edits
   for _, dc in ipairs(edit.documentChanges or {}) do
-    if dc.kind or not dc.textDocument or dc.textDocument.uri ~= uri then
+    if dc.kind or not dc.textDocument or not same_file(dc.textDocument.uri, uri) then
       return nil
     end
     edits = vim.list_extend(edits or {}, dc.edits)
   end
   for u, e in pairs(edit.changes or {}) do
-    if u ~= uri then
+    if not same_file(u, uri) then
       return nil
     end
     edits = vim.list_extend(edits or {}, e)
