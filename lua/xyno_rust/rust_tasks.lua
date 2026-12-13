@@ -2,19 +2,11 @@
 -- minimal) and a project scaffold command. Honors the :RustContext choice.
 local M = {}
 
---- `<build argv> && samply record <bin>`: through sh on POSIX, through cmd.exe on
---- Windows (where sh may be missing and vim.fn.shellescape quotes for the 'shell' option).
+--- `<build argv> && samply record <bin>`: through sh on POSIX; on Windows (where sh may be missing, and a
+--- cmd.exe line would have its quotes escaped a second time) through xyno_rust.build_then, with no shell.
 function M.samply_cmd(build, bin)
   if vim.fn.has("win32") == 1 then
-    local function q(s)
-      return '"' .. s:gsub('"', '""') .. '"'
-    end
-    return {
-      "cmd",
-      "/s",
-      "/c",
-      '"' .. table.concat(vim.tbl_map(q, build), " ") .. " && samply record " .. q(bin) .. '"',
-    }
+    return require("xyno_rust.build_then").argv(build, { "samply", "record", bin })
   end
   return {
     "sh",
