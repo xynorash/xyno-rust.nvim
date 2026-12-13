@@ -1,6 +1,5 @@
 -- xyno_rust.trust: the workspace-trust gate for running targets, tools and `act`, its API and :RustTrust.
 -- Also the claim that reading cargo metadata of an unknown workspace executes nothing of it.
--- xyno-os: linux,macos (canary scripts are shell scripts)
 local H = require("xyno_rust_test.helpers")
 H.fake_snacks()
 require("xyno_rust").setup()
@@ -114,7 +113,8 @@ describe("trust store", function()
     local base = H.tmpdir()
     vim.fn.mkdir(base .. "/real", "p")
     vim.fn.mkdir(base .. "/other", "p")
-    vim.uv.fs_symlink(base .. "/real", base .. "/link")
+    -- (a junction on Windows: a plain symlink there is a file link, whatever it points at)
+    assert(vim.uv.fs_symlink(base .. "/real", base .. "/link", H.is_win and { junction = true } or { dir = true }))
     trust.trust(base .. "/real")
     H.ok(trust.is_trusted(base .. "/link"))
     H.not_ok(trust.is_trusted(base .. "/other"))
@@ -530,14 +530,7 @@ describe("reading cargo metadata of an unknown workspace executes nothing of it"
     local dir = H.tmpdir()
     local canary = dir .. "-canary"
     vim.fn.mkdir(canary, "p")
-    local script = canary .. "/run.sh"
-    write(
-      script,
-      ('#!/bin/sh\necho "$0 $*" >> %s/executed\ncase "$1" in -*) exec rustc "$@" ;; *) exec "$@" ;; esac\n'):format(
-        canary
-      )
-    )
-    vim.uv.fs_chmod(script, 493)
+    local script = H.canary_script(canary, canary .. "/executed")
     write(dir .. "/Cargo.toml", '[package]\nname = "trap"\nversion = "0.1.0"\nedition = "2021"\nbuild = "build.rs"\n')
     write(dir .. "/src/main.rs", "fn main() {}\n")
     write(dir .. "/build.rs", ('fn main() { std::fs::write("%s/build-rs-ran", "x").unwrap(); }\n'):format(canary))
