@@ -105,7 +105,7 @@ end
 
 ---@param buf integer
 ---@param root string
----@param opts? { name?: string }
+---@param opts? { name?: string, on_exit?: function }
 function F.start(buf, root, opts)
   opts = opts or {}
   local self = setmetatable({
@@ -176,7 +176,12 @@ function F.start(buf, root, opts)
     end
     return srv
   end
-  self.id = assert(vim.lsp.start({ name = opts.name or "rust-analyzer", cmd = cmd, root_dir = root }, { bufnr = buf }))
+  self.id = assert(
+    vim.lsp.start(
+      { name = opts.name or "rust-analyzer", cmd = cmd, root_dir = root, on_exit = opts.on_exit },
+      { bufnr = buf }
+    )
+  )
   vim.wait(2000, function()
     local c = vim.lsp.get_client_by_id(self.id)
     return c ~= nil and c.initialized and c.attached_buffers[buf] ~= nil

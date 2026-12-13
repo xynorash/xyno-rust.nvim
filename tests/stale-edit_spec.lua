@@ -391,6 +391,34 @@ describe("code_actions module", function()
   end)
 end)
 
+describe("restart supervision of a server Neovim stops", function()
+  -- `:lsp restart` (a saved Cargo.toml does one) terminates a server that has not finished initialising:
+  -- it exits with signal 15, which counted as a crash; after three the supervisor gave up
+  it("a stop by Neovim is no crash: no restart, no warning, no 'giving up'", function()
+    local notes, notify = {}, vim.notify
+    vim.notify = function(msg)
+      notes[#notes + 1] = msg
+    end
+    local supervisor = require("xyno_rust.rust_restart").on_exit("bacon_ls")
+    for _ = 1, 4 do
+      open(nil, { name = "bacon_ls", on_exit = supervisor })
+      ra.client:stop(true) -- terminate(): exit code 0, signal 15
+      vim.wait(300, function()
+        return false
+      end)
+      ra = nil
+      vim.cmd("silent! %bwipeout!")
+    end
+    vim.notify = notify
+    H.eq(
+      {},
+      vim.tbl_filter(function(m)
+        return m:find("exit", 1, true) ~= nil
+      end, notes)
+    )
+  end)
+end)
+
 describe("hammering edit, save, check and fix-all", function()
   it("never removes anything but the `use` lines, whatever the order", function()
     local source = {

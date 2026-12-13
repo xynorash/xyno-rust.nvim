@@ -268,6 +268,65 @@ describe("fix-all after an edit", function()
   end)
 end)
 
+describe("fix-all right after :w (real rust-analyzer)", function()
+  -- the CI failure of "fix-all after an edit": between the write and the next check's report the server
+  -- still serves the fixes of the old text; applied, they deleted whatever had moved to those lines
+  it("never removes a line it was not meant for, however soon after the write", function()
+    H.need_rust()
+    local dir, buf = H.open_fixture("fix-lab", "src/lib.rs")
+    H.start_ra(buf, dir)
+    H.wait_for(function()
+      return #vim.diagnostic.get(buf) >= 2
+    end, 90000, "diagnostics")
+    local function without_fixed_lines()
+      return vim.tbl_filter(function(l)
+        return not l:match("^use ")
+      end, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+    end
+    for round = 1, 3 do
+      if round > 1 then
+        -- the unused imports again, so that every round has fixes to (wrongly) apply
+        vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "use std::collections::HashMap;", "use std::fmt::Debug;" })
+        vim.cmd("silent write")
+        H.wait_for(function()
+          for _, d in ipairs(vim.diagnostic.get(buf)) do
+            if d.lnum <= 1 and d.message:find("unused import", 1, true) then
+              return require("xyno_rust.check_state").fresh(
+                vim.lsp.get_clients({ bufnr = buf, name = "rust-analyzer" })[1].id,
+                vim.api.nvim_buf_get_name(buf)
+              )
+            end
+          end
+        end, 90000, "diagnostics for round " .. round)
+      end
+      local added = {}
+      for i = 1, round do
+        added[i] = ("// round %d, line %d"):format(round, i)
+      end
+      vim.api.nvim_buf_set_lines(buf, 0, 0, false, added)
+      local expected = without_fixed_lines()
+      vim.cmd("silent write")
+      local done
+      M.fix_all(buf, {}, function(r)
+        done = r
+      end)
+      H.wait_for(function()
+        return done
+      end, 90000, "fix all")
+      H.is_nil(done.err)
+      local after = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+      -- `unused` and `mut` may be renamed / removed by their own fixes: every other line stays
+      for _, l in ipairs(expected) do
+        if not l:find("unused", 1, true) and not l:find("mut x", 1, true) and not l:find("_unused", 1, true) then
+          H.has(after, l, "round " .. round .. " kept " .. vim.inspect(l))
+        end
+      end
+      H.ok(done.applied >= 2, "round " .. round .. ": " .. vim.inspect(done))
+      H.not_ok(table.concat(after, "\n"):find("use std::fmt::Debug;", 1, true), "round " .. round)
+    end
+  end)
+end)
+
 describe("fix-all merging (fake edits)", function()
   local function r(l1, c1, l2, c2)
     return { start = { line = l1, character = c1 }, ["end"] = { line = l2, character = c2 } }
