@@ -133,7 +133,8 @@ function M.describe(profile, node)
   )
   local f = profile.funcs[node.name]
   if f and f.path then
-    text = text .. ("   %s:%d"):format(vim.fn.fnamemodify(f.path, ":~:."), f.line)
+    local path = require("xyno_rust.fsutil").slash(vim.fn.fnamemodify(f.path, ":~:."))
+    text = text .. ("   %s:%d"):format(path, f.line)
   end
   return text
 end

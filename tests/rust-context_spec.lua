@@ -213,10 +213,10 @@ describe("rust_context", function()
     end)
 
     it("a hand-edited state file with wrong types is sanitised: no error in show / ra_cargo / bacon_args", function()
-      H.known_issue({ "windows" }, "the state-file sanitising spec failed on Windows in the xynovim CI; not diagnosed")
       local basic = H.fixture("basic")
+      local key = rc.canon(basic) -- the spelling the plugin writes (forward slashes on Windows)
       vim.fn.mkdir(vim.fs.dirname(state_file), "p")
-      write_text(state_file, vim.json.encode({ [basic] = { features = 5, target = {}, all = "yes", no_default = 1 } }))
+      write_text(state_file, vim.json.encode({ [key] = { features = 5, target = {}, all = "yes", no_default = 1 } }))
       local ctx = rc.get(basic)
       H.is_nil(ctx.features)
       H.is_nil(ctx.no_default)
@@ -228,7 +228,7 @@ describe("rust_context", function()
       write_text(
         state_file,
         vim.json.encode({
-          [basic] = { all = false, features = { "a", 3, "", "b" }, target = "wasm32-unknown-unknown" },
+          [key] = { all = false, features = { "a", 3, "", "b" }, target = "wasm32-unknown-unknown" },
           other = 7,
         })
       )
@@ -309,6 +309,11 @@ for i = 1, 15 do
 end
 ]]):format(H.repo)
         )
+        -- eight nvims creating their log directory at the same moment can fail one of them (E739 from
+        -- Neovim's own vim.log): make it first, the race under test is the state file's
+        for _, app in ipairs({ "nvim", "nvim-data" }) do
+          vim.fn.mkdir(state .. "/" .. app .. "/logs", "p")
+        end
         local jobs = {}
         for id = 1, 8 do
           jobs[id] = vim.system({ vim.fn.exepath("nvim"), "--headless", "-u", "NONE", "-l", script, tostring(id) }, {
@@ -918,7 +923,6 @@ describe("rust_context with live servers", function()
   end)
 
   it("apply updates the matching rust-analyzer clients, reloads and notifies", function()
-    H.known_issue({ "windows" }, "live rust-analyzer flows fail or hang on Windows in the xynovim CI; not diagnosed")
     local s = live()
     -- a second rust-analyzer client rooted at another workspace must stay untouched
     -- (started by hand: rustaceanvim would attach the existing client to it instead)
@@ -959,7 +963,6 @@ describe("rust_context with live servers", function()
   end)
 
   it("apply(root, nil) resets the running clients to all features", function()
-    H.known_issue({ "windows" }, "live rust-analyzer flows fail or hang on Windows in the xynovim CI; not diagnosed")
     local s = live()
     notes()
     rc.apply(s.root, { all = false, features = { "ssr" } })
@@ -973,7 +976,6 @@ describe("rust_context with live servers", function()
   end)
 
   it("default context reports compile_error! from rust-analyzer", function()
-    H.known_issue({ "windows" }, "live rust-analyzer flows fail or hang on Windows in the xynovim CI; not diagnosed")
     local s = live()
     H.wait_for(function()
       return conflict(s.buf, "rust-analyzer")
@@ -981,7 +983,6 @@ describe("rust_context with live servers", function()
   end)
 
   it("selecting only ssr removes the error, reset brings it back", function()
-    H.known_issue({ "windows" }, "live rust-analyzer flows fail or hang on Windows in the xynovim CI; not diagnosed")
     local s = live()
     H.wait_for(function()
       return conflict(s.buf, "rust-analyzer")
@@ -1035,7 +1036,6 @@ describe("rust_context with live servers", function()
   end)
 
   it("a stored csr choice is what a fresh server start gets (rust-analyzer settings from ra_cargo)", function()
-    H.known_issue({ "windows" }, "live rust-analyzer flows fail or hang on Windows in the xynovim CI; not diagnosed")
     H.need_rust()
     local ws = H.fixture("workspace")
     notes()

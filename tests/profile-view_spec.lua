@@ -26,7 +26,9 @@ end
 local function load(opts)
   local dir, text = fixture()
   local p = assert(P.parse(text, nil, vim.tbl_extend("force", { root = dir }, opts or {})))
-  return p, dir, vim.uv.fs_realpath(dir) .. "/src/work.rs", vim.uv.fs_realpath(dir) .. "/src/main.rs"
+  -- the profile keys its files in one spelling (forward slashes on Windows too)
+  local real = vim.fs.normalize(vim.uv.fs_realpath(dir))
+  return p, dir, real .. "/src/work.rs", real .. "/src/main.rs"
 end
 
 local function samples_of(text)
@@ -190,7 +192,7 @@ describe("the list view", function()
     end
     H.ok(at6, "line 6 of main.rs has heat")
     H.eq("▍", vim.trim(at6.sign_text))
-    local call = p.lines[vim.uv.fs_realpath(dir) .. "/src/main.rs"][6]
+    local call = p.lines[vim.fs.normalize(vim.uv.fs_realpath(dir)) .. "/src/main.rs"][6]
     H.match(at6.virt_text[1][1], ("total %.1f%%%%"):format(100 * call.total / p.samples))
     -- a file opened afterwards gets it too
     vim.cmd("wincmd t")

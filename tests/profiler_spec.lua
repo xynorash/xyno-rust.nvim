@@ -54,6 +54,21 @@ describe("formats", function()
     H.eq(0, a.funcs["hot::main"].self)
   end)
 
+  it("reads the same profile from a file with CRLF line ends (checked out or saved on Windows)", function()
+    for _, name in ipairs({ "perf.script", "sample.folded" }) do
+      local text = read(fx .. "/" .. name):gsub("\r\n", "\n")
+      local crlf = text:gsub("\n", "\r\n")
+      H.eq(P.detect(text), P.detect(crlf), name)
+      local a, b = assert(P.parse(text)), assert(P.parse(crlf))
+      H.eq(a.samples, b.samples, name)
+      H.eq(a.funcs, b.funcs, name)
+      H.eq(a.lines, b.lines, name)
+    end
+    local src = read(H.fixtures .. "/profiles/hotpath.perf"):gsub("\r\n", "\n")
+    local a, b = assert(P.parse(src)), assert(P.parse((src:gsub("\n", "\r\n"))))
+    H.eq(vim.tbl_keys(a.funcs), vim.tbl_keys(b.funcs), "source lines too")
+  end)
+
   it("hot() orders by self samples", function()
     local p = assert(P.parse(read(fx .. "/perf.script")))
     local hot = P.hot(p, 3)
