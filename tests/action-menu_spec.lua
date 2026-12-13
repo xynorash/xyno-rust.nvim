@@ -360,6 +360,26 @@ describe("fix-all merging (fake edits)", function()
     H.eq({ "A", "bbb", "C" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
   end)
 
+  -- rust-analyzer writes a file's URI its own way (on Windows the drive letter in lower case): compared as
+  -- strings, no fix was ever this buffer's there and :RustFixAll applied nothing
+  it("takes a fix whose URI spells the buffer's file another way", function()
+    local buf = scratch({ "aaa" })
+    local uri = vim.uri_from_bufnr(buf)
+    local other = uri:gsub("a%.rs$", "a%%2Ers")
+    if H.is_win then
+      other = other:gsub("^file:///(%a)", function(d)
+        return "file:///" .. (d == d:lower() and d:upper() or d:lower())
+      end)
+    end
+    H.ok(other ~= uri, other)
+    local res
+    M._apply_round(buf, uri, { act(other, { { range = r(0, 0, 0, 3), newText = "A" } }) }, nil, function(n, err)
+      res = { n, err }
+    end)
+    H.eq(1, res[1])
+    H.eq({ "A" }, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
+  end)
+
   it("skips fixes that touch another file, run a command or create files", function()
     local buf = scratch({ "aaa" })
     local uri = vim.uri_from_bufnr(buf)
