@@ -31,6 +31,20 @@ local locks = {} -- workspace root -> Cargo.lock signature (kept while clippy is
 local swept = {} -- client ids stopped by sweep(): their exit is not a crash
 local SERVER_EXES = { ["rust-analyzer"] = true, ["bacon-ls"] = true }
 
+--- Paths are compared in one spelling, rust_context's (Windows: buffers are D:\..., roots d:/...;
+--- elsewhere the path is untouched), and a root may begin with a drive letter.
+local function norm(p)
+  return require("xyno_rust.rust_context").canon(p)
+end
+
+local function absolute(p)
+  return p ~= nil and (p:sub(1, 1) == "/" or p:match("^%a:[/\\]") ~= nil)
+end
+
+local function under(file, root)
+  return vim.startswith(norm(file), norm(root) .. "/")
+end
+
 local function bacon_clients()
   return vim.lsp.get_clients({ name = "bacon_ls" })
 end
@@ -167,7 +181,7 @@ function M.check_shadow()
   local restart = false
   for _, c in ipairs(bacon_clients()) do
     local root = c.config.root_dir
-    if root and root:sub(1, 1) == "/" then
+    if absolute(root) then
       local live = live_sig(root)
       if live ~= "-" and lives[root] and lives[root] ~= live then
         restart = true
@@ -199,7 +213,7 @@ local function relevant(file)
   end
   for _, c in ipairs(bacon_clients()) do
     local root = c.config.root_dir
-    if root and file:sub(1, #root + 1) == root .. "/" then
+    if root and under(file, root) then
       return true
     end
   end
@@ -218,13 +232,13 @@ local function orphan_rust_buffer()
       vim.api.nvim_buf_is_loaded(b)
       and vim.bo[b].filetype == "rust"
       and vim.bo[b].buftype == ""
-      and name:sub(1, 1) == "/"
-      and not name:find("/%.cargo/registry/")
-      and not name:find("/%.cargo/git/")
-      and not name:find("/%.rustup/")
+      and absolute(name)
+      and not norm(name):find("/%.cargo/registry/")
+      and not norm(name):find("/%.cargo/git/")
+      and not norm(name):find("/%.rustup/")
     then
       local root = rc.root(name, { nowait = true }) -- (every focus event: never wait for cargo here)
-      if root and root:sub(1, 1) == "/" and vim.uv.fs_stat(root .. "/Cargo.toml") then
+      if absolute(root) and vim.uv.fs_stat(root .. "/Cargo.toml") then
         return true
       end
     end
@@ -237,7 +251,7 @@ local function server_root(file)
   for _, name in ipairs({ "bacon_ls", "rust-analyzer" }) do
     for _, c in ipairs(vim.lsp.get_clients({ name = name })) do
       local root = c.config.root_dir
-      if root and root:sub(1, 1) == "/" and file:sub(1, #root + 1) == root .. "/" then
+      if absolute(root) and under(file, root) then
         return root
       end
     end

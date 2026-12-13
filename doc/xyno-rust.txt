@@ -425,6 +425,13 @@ trust it, trust everything under its parent, run once, or do not run. The
 answer is remembered in `stdpath("state")/xyno-rust-trust.json`; |:RustTrust|
 lists and revokes it. Headless (no UI), the answer is "do not run".
 
+One file has one name in the fingerprint however it is spelled (Windows
+separators, drive letter case, verbatim and short names, the case in a
+case-insensitive directory); two files of a case-sensitive directory stay two.
+For a watched symlink, where it points is part of the fingerprint. After an
+update that changes how a workspace is fingerprinted (it holds a watched
+symlink) the question comes once more.
+
 Reading `cargo metadata --no-deps` and `cargo locate-project` needs no
 trust: neither runs build.rs, a proc macro or the configured rustc. A
 resolving `cargo metadata` (xyno_rust.crate_meta) does run a configured rustc
