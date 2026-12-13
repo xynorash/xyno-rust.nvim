@@ -114,7 +114,8 @@ function M.verify(edit)
     local name = vim.fn.fnamemodify(path, ":~:.")
     if buf then
       local have = vim.lsp.util.buf_versions[buf]
-      if c.version and c.version > 0 and have and have > 0 and have ~= c.version then
+      -- Neovim's own rule (the buffer moved past the version the server worked on), for EVERY document
+      if c.version and c.version > 0 and have and have > c.version then
         return false, name .. " changed since the server computed the edit"
       end
       if snap then
