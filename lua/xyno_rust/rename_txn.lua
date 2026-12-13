@@ -10,6 +10,7 @@
 -- Anything else is the stock `u` (or whatever `u` was mapped to before).
 -- Nothing written after the edit is destroyed: a created file that has content is not removed, a path
 -- that exists again is not overwritten, a changed file is not deleted.
+local uri_of = require("xyno_rust.uri")
 local guard = require("xyno_rust.edit_guard")
 local check = require("xyno_rust.check_state")
 
@@ -33,7 +34,7 @@ local function lines_of(buf)
 end
 
 local function path_of(uri)
-  return vim.fs.normalize(vim.uri_to_fname(uri))
+  return vim.fs.normalize(uri_of.to_fname(uri))
 end
 
 local function real(p)
@@ -228,7 +229,7 @@ function M.apply(edit, enc, opts)
     else
       local path = before_renames(path_of(c.uri), ops_so_far)
       -- the same lookup Neovim applies with, unless the uri names what a rename op will only create
-      local buf = path == path_of(c.uri) and vim.uri_to_bufnr(c.uri) or vim.fn.bufadd(path)
+      local buf = path == path_of(c.uri) and uri_of.to_buf(c.uri) or vim.fn.bufadd(path)
       local e = by_buf[buf]
       if not e then
         local loaded = vim.api.nvim_buf_is_loaded(buf)

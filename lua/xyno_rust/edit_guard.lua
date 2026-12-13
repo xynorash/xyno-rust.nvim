@@ -14,6 +14,7 @@
 --   * compiler quick fixes that do not provably belong to the current text are not handed out
 --   * apply_workspace_edit refuses, as a whole, an edit one of whose files changed since its stamp or
 --     does not have the version the server named
+local uri_of = require("xyno_rust.uri")
 local check = require("xyno_rust.check_state")
 
 local M = {}
@@ -109,12 +110,13 @@ function M.verify(edit)
     end
   end
   for _, c in ipairs(M.touched(edit)) do
-    local path = vim.uri_to_fname(c.uri)
+    local path = uri_of.to_fname(c.uri)
     local buf = check.buffer_of(path)
     local name = vim.fn.fnamemodify(path, ":~:.")
     if buf then
       local have = vim.lsp.util.buf_versions[buf]
-      if c.version and c.version > 0 and have and have > 0 and have ~= c.version then
+      -- Neovim's own rule (the buffer moved past the version the server worked on), for EVERY document
+      if c.version and c.version > 0 and have and have > c.version then
         return false, name .. " changed since the server computed the edit"
       end
       if snap then
@@ -148,32 +150,25 @@ end
 
 -- ------------------------------------------------------------- check fixes
 
---- An edit the server did not compute for this request: no document version and nothing left to
---- resolve. For rust-analyzer these are the fixes of cargo check (its own assists are lazy or
---- versioned); every bacon-ls fix is one.
-local function precomputed(client, a)
-  if type(a.edit) ~= "table" or a.data ~= nil then
+--- A fix made from compiler output: an edit that is ready at once (nothing left to resolve) in the
+--- plain `changes` form. rust-analyzer sends cargo check's suggestions so, and bacon-ls all of its fixes;
+--- the server's own assists are lazy or `documentChanges`, computed from the text it has now.
+local function precomputed(a)
+  local edit = a.edit
+  if type(edit) ~= "table" or a.data ~= nil or edit.documentChanges then
     return false
   end
-  if client.name == "bacon_ls" then
-    return true
-  end
-  for _, c in ipairs(M.touched(a.edit)) do
-    if c.version then
-      return false
-    end
-  end
-  return #M.touched(a.edit) > 0
+  return next(edit.changes or {}) ~= nil
 end
 
 --- Why the fix of `a` cannot be trusted for the current text, or nil when it can.
 ---@return string?
 function M.stale(client, a)
-  if not precomputed(client, a) then
+  if not precomputed(a) then
     return nil
   end
   for _, c in ipairs(M.touched(a.edit)) do
-    local path = vim.uri_to_fname(c.uri)
+    local path = uri_of.to_fname(c.uri)
     local fresh = client.name == "bacon_ls" and check.fresh_bacon or check.fresh
     local ok, why = fresh(client.id, path)
     if not ok then
@@ -201,7 +196,7 @@ function M.stale(client, a)
     end
   end
   for _, d in ipairs(client.name == "bacon_ls" and a.diagnostics or {}) do
-    local buf = check.buffer_of(vim.uri_to_fname(M.touched(a.edit)[1].uri))
+    local buf = check.buffer_of(uri_of.to_fname(M.touched(a.edit)[1].uri))
     if buf and check.contradicts(buf, d.message) then
       return "clippy saw another text"
     end

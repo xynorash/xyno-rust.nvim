@@ -238,6 +238,38 @@ describe("action menu", function()
   end)
 end)
 
+describe("the server's own fixes are not compiler fixes", function()
+  -- rust-analyzer sends some of its own fixes ready made, as documentChanges; for a file that is not
+  -- open they carry no version. They are computed from the current text: offered without any check.
+  it("offers one that edits another file though no check has ever run", function()
+    open()
+    local other = root .. "/src/other.rs"
+    vim.fn.writefile({ "fn private() {}" }, other)
+    ra.answers["textDocument/codeAction"] = function(_, reply)
+      reply({
+        {
+          title = "Change visibility to pub",
+          kind = "quickfix",
+          edit = {
+            documentChanges = {
+              {
+                textDocument = { uri = vim.uri_from_fname(other), version = vim.NIL },
+                edits = {
+                  {
+                    range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } },
+                    newText = "pub ",
+                  },
+                },
+              },
+            },
+          },
+        },
+      })
+    end
+    H.eq({ "Change visibility to pub" }, quickfix_titles(menu()))
+  end)
+end)
+
 describe("Neovim's own code action and rename", function()
   local function code_action(select)
     local old = vim.ui.select
@@ -337,6 +369,27 @@ describe("Neovim's own code action and rename", function()
     H.eq(obefore, vim.api.nvim_buf_get_lines(ob, 0, -1, false))
   end)
 
+  it("finds the buffer of a file opened through a symlinked directory", function()
+    H.need_posix("symlinks without privileges")
+    local dir = H.tmpdir()
+    vim.fn.mkdir(dir .. "/real", "p")
+    vim.fn.writefile({ "fn a() {}" }, dir .. "/real/f.rs")
+    assert(vim.uv.fs_symlink(dir .. "/real", dir .. "/link"))
+    vim.cmd.edit(vim.fn.fnameescape(dir .. "/link/f.rs"))
+    local b = vim.api.nvim_get_current_buf()
+    local guard = require("xyno_rust.edit_guard")
+    local edit = guard.stamp({
+      changes = {
+        [vim.uri_from_fname(vim.uv.fs_realpath(dir .. "/real/f.rs"))] = {
+          { range = { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 0 } }, newText = "x" },
+        },
+      },
+    })
+    H.eq(true, (guard.verify(edit)))
+    vim.api.nvim_buf_set_lines(b, 0, 0, false, { "// typed" })
+    H.eq(false, (guard.verify(edit)), "the typed text is seen")
+  end)
+
   it("drops the TextEdits of a move/join answer the text has outrun", function()
     open()
     local answer
@@ -388,6 +441,43 @@ describe("code_actions module", function()
     H.is_nil(err)
     H.eq(2, n)
     H.eq({ "// stays", "pub fn keep() {}" }, lines())
+  end)
+end)
+
+describe("bacon-ls fixes (made from the ranges of the diagnostics sent back to it)", function()
+  it("are offered for the text clippy saw and not after typing", function()
+    open(nil, { name = "bacon_ls" })
+    ra.answers["textDocument/codeAction"] = function(params, reply)
+      local out = {}
+      for _, d in ipairs(params.context.diagnostics) do
+        out[#out + 1] = {
+          title = "Remove",
+          kind = "quickfix",
+          diagnostics = { d },
+          edit = { changes = { [ra.uri] = { { range = d.range, newText = "" } } } },
+        }
+      end
+      reply(out)
+    end
+    local diag = fake.compile(lines())[1].diagnostic
+    diag.message = diag.data.rendered -- bacon-ls sends the rendered text as the message
+    diag.data = nil
+    ra:publish({ diag })
+    settle()
+    local function offered()
+      local res = ra.client:request_sync("textDocument/codeAction", {
+        textDocument = { uri = ra.uri },
+        range = diag.range,
+        context = { diagnostics = { diag }, triggerKind = 2 },
+      }, 5000, buf)
+      return #res.result
+    end
+    H.eq(1, offered())
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "// typed" })
+    H.eq(0, offered(), "the ranges are the old text's")
+    ra:publish({ diag }) -- a run that had started before the keystroke reports late
+    settle()
+    H.eq(0, offered(), "it quotes a line that is not there")
   end)
 end)
 

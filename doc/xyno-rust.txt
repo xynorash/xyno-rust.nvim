@@ -121,7 +121,16 @@ nothing. Calling it again replaces the autocommands.
 :RustFixAll             Apply the preferred quick fixes of the buffer as one
                         undo step. Cargo-check diagnostics are skipped while
                         the buffer has unsaved changes (they describe the
-                        saved text); it waits for rust-analyzer to be idle.
+                        saved text); it waits for rust-analyzer to be idle,
+                        and after |:write| for the check that reads the saved
+                        text.
+
+No server edit is applied to a text it was not computed for (|xyno_rust.edit_guard|
+is on after setup()): requests that answer with edits are stamped with the
+state of the buffers, compiler quick fixes are offered only when the check read
+the current text, and an edit whose files changed meanwhile is refused as a
+whole. This covers |vim.lsp.buf.code_action()| and |vim.lsp.buf.rename()| too.
+                                                        *xyno_rust.edit_guard*
 
                                                                      *:RustRun*
 :RustRun [name]         Run configurations saved per project: a named cargo

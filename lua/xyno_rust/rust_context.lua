@@ -7,6 +7,7 @@
 --
 -- ctx = { all = boolean, no_default = boolean, features = string[], target = string? }
 -- Default (nothing stored): all features, host target - i.e. the old behaviour.
+local uri_of = require("xyno_rust.uri")
 local M = {}
 
 local state_file = vim.fn.stdpath("state") .. "/rust-context.json"
@@ -287,7 +288,7 @@ local function serves(c, root)
     return true
   end
   for _, wf in ipairs(c.workspace_folders or {}) do
-    if is(wf.uri and vim.uri_to_fname(wf.uri)) then
+    if is(wf.uri and uri_of.to_fname(wf.uri)) then
       return true
     end
   end

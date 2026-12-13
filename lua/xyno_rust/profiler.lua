@@ -19,6 +19,7 @@
 --
 -- Parsing is incremental (a time budget per slice), so a profile of tens of megabytes does not freeze the
 -- editor. Counts are samples; with a clock event (task-clock, cpu-clock) they are also CPU time.
+local uri_of = require("xyno_rust.uri")
 local M = {}
 
 M.MAX_BYTES = 512 * 1024 * 1024
@@ -689,7 +690,7 @@ function M.jump(name, at)
       end
       local function go(s)
         local loc = s.location
-        M.open_at(vim.uri_to_fname(loc.uri), loc.range.start.line + 1, loc.range.start.character)
+        M.open_at(uri_of.to_fname(loc.uri), loc.range.start.line + 1, loc.range.start.character)
       end
       if #hits == 1 then
         return go(hits[1])
@@ -699,7 +700,7 @@ function M.jump(name, at)
         format_item = function(s)
           return ("%s  %s:%d"):format(
             s.containerName or "",
-            vim.fn.fnamemodify(vim.uri_to_fname(s.location.uri), ":~:."),
+            vim.fn.fnamemodify(uri_of.to_fname(s.location.uri), ":~:."),
             s.location.range.start.line + 1
           )
         end,
