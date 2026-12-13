@@ -9,6 +9,7 @@
 --   local b = require("xyno_rust_test.fake_bacon").start(buf, root)
 --   b.run_ms    how long a run takes (20), false: it never ends
 --   b.sent      the texts received by didChange, in order
+--   b.ignore_changes   a didChange starts no run (to order runs by hand)
 --   b.saves     how many didSave arrived
 --   b.log       "didChange" / "didSave" / "didClose" in order of arrival
 local F = {}
@@ -164,9 +165,11 @@ function F.start(buf, root)
         local text = params.contentChanges[1].text
         self.sent[#self.sent + 1] = text
         local lines = vim.split((text:gsub("\n$", "")), "\n", { plain = true })
-        vim.schedule(function()
-          self:run(lines)
-        end)
+        if not self.ignore_changes then
+          vim.schedule(function()
+            self:run(lines)
+          end)
+        end
       elseif method == "textDocument/didSave" then
         self.saves = self.saves + 1
       elseif method == "exit" then

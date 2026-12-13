@@ -382,6 +382,43 @@ describe("live_check: the quiet period ends on save", function()
     H.not_ok(check.fresh_bacon(id, vim.api.nvim_buf_get_name(buf)))
   end)
 
+  it("a run begun while a change was held stays old after the change is sent", function()
+    open(nil, { ra = false, hold = 60000 })
+    bacon:check()
+    local id = bacon.client.id
+    bacon.ignore_changes = true
+    type_at(0, "// held")
+    sleep(250)
+    H.ok(live.held(bacon.client, buf))
+    bacon.run_ms = 100
+    bacon:run(SOURCE) -- reads the old text
+    sleep(20)
+    live.flush(bacon.client)
+    sleep(200) -- it ends and reports; the run for the sent text has not begun
+    H.not_ok(check.caught_up(id, buf))
+    H.not_ok(check.fresh_bacon(id, vim.api.nvim_buf_get_name(buf)))
+  end)
+
+  it("diagnostics that arrive while a change is held are not current, even before any run ended", function()
+    open(nil, { ra = false, hold = 60000 })
+    type_at(0, "// held")
+    sleep(250)
+    bacon:notify("textDocument/publishDiagnostics", { uri = bacon.uri, diagnostics = bacon_fake.lint(SOURCE) })
+    sleep(50)
+    H.not_ok(check.fresh_bacon(bacon.client.id, vim.api.nvim_buf_get_name(buf)))
+  end)
+
+  it("a cancelled run that no run follows has read nothing", function()
+    open(nil, { ra = false })
+    bacon.run_ms = false
+    bacon:run(SOURCE)
+    sleep(50)
+    bacon:progress("end", bacon.runs, "cancelled by user")
+    sleep(50)
+    H.not_ok(check.running(bacon.client.id))
+    H.not_ok(check.caught_up(bacon.client.id, buf))
+  end)
+
   it("drops the held change of a closed buffer, and survives the client going away", function()
     open(nil, { ra = false, hold = 100 })
     type_at(0, "// never sent")
