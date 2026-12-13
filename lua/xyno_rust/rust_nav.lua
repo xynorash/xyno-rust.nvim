@@ -279,6 +279,8 @@ end
 --- Show the picker for the references `res` of `word`. Called again when a group is hidden or shown from inside
 --- the picker, without asking the server again.
 local function show(res, declarations, word, encoding, opts)
+  local loaded, status = pcall(require, "xyno_rust.lsp_status")
+  local loading = loaded and status.ra_loading(0)
   local cwd = vim.fs.normalize(vim.fn.getcwd())
   local function rel(p)
     p = vim.fs.normalize(p)
@@ -323,7 +325,7 @@ local function show(res, declarations, word, encoding, opts)
     ["<a-o>"] = { "xyno_toggle_imports", mode = { "n", "i" }, desc = "Hide / show imports" },
   }
   local picker_opts = {
-    title = ("Usages of %s: %s"):format(word, summary),
+    title = ("Usages of %s: %s%s"):format(word, summary, loading and " (still loading: may be incomplete)" or ""),
     items = items,
     format = function(item)
       return {

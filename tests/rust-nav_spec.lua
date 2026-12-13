@@ -597,3 +597,45 @@ describe("grouped usages from gr: the declaration row and the single-usage jump"
     vim.api.nvim_buf_delete(buf, { force = true })
   end)
 end)
+
+describe("grouped usages while rust-analyzer is still loading", function()
+  local N = require("xyno_rust.rust_nav")
+
+  it("the title says the list may be incomplete, and not once the server is ready", function()
+    local dir = vim.fs.normalize(vim.uv.fs_realpath(H.tmpdir()))
+    vim.fn.writefile({ "fn used() {}" }, dir .. "/m.rs")
+    local buf = H.open(dir .. "/m.rs")
+    stub(vim.lsp, "get_clients", function()
+      return { { offset_encoding = "utf-16" } }
+    end)
+    stub(N, "request_references", function(_, _, cb)
+      cb({
+        {
+          uri = vim.uri_from_fname(dir .. "/m.rs"),
+          range = { start = { line = 0, character = 3 }, ["end"] = { line = 0, character = 7 } },
+        },
+      })
+    end)
+    local status = require("xyno_rust.lsp_status")
+    local loading = true
+    stub(status, "ra_loading", function()
+      return loading
+    end)
+    local function title()
+      local got
+      N.all_usages({
+        pick = function(_, popts)
+          got = popts.title
+        end,
+      })
+      H.wait_for(function()
+        return got
+      end, 3000, "picker")
+      return got
+    end
+    H.match(title(), "still loading: may be incomplete", true)
+    loading = false
+    H.not_ok(title():find("loading", 1, true))
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+end)
