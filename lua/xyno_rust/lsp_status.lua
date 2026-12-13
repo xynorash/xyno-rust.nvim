@@ -344,7 +344,8 @@ function M.add_part(fn)
   end
 end
 
---- Combined lualine string ("" hides the component outside Rust buffers).
+--- Combined lualine string ("" hides the component outside Rust buffers). It is statusline syntax: a `%` in it
+--- ("Indexing 19%") is doubled, else Neovim rejects the whole line (E539).
 function M.component()
   local parts = {}
   for _, f in ipairs(extra) do
@@ -356,7 +357,7 @@ function M.component()
   for _, f in ipairs({ M.deps, M.rust_analyzer, M.bacon }) do
     parts[#parts + 1] = f()
   end
-  return table.concat(parts, " | ")
+  return (table.concat(parts, " | "):gsub("%%", "%%%%"))
 end
 
 --- Number of clients with remembered state (for the health check and the specs).
