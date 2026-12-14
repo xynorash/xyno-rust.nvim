@@ -1248,6 +1248,22 @@ describe("lsp_status (fake clients)", function()
     H.eq("RA stopped | clippy stopped", status.component())
   end)
 
+  it("component(): a progress percentage is escaped, so it is a valid 'statusline'", function()
+    local b = scratch_buf()
+    vim.api.nvim_set_current_buf(b)
+    local ra = ra_client(b, function() end)
+    attach(ra, b)
+    progress(ra, "t1", { kind = "begin", title = "Indexing", percentage = 19 })
+    H.eq("RA Indexing 19%", status.rust_analyzer(b), "the plain text")
+    local text = status.component()
+    H.eq("RA Indexing 19%%", text)
+    -- unescaped, Neovim rejected the line: E539, "19% " is not a statusline item
+    local old = vim.o.statusline
+    vim.o.statusline = text .. " | x"
+    H.eq("RA Indexing 19% | x", vim.api.nvim_eval_statusline(vim.o.statusline, {}).str)
+    vim.o.statusline = old
+  end)
+
   it("is event driven: no timers or polling, nothing scheduled at idle", function()
     local src = table.concat(vim.fn.readfile(H.repo .. "/lua/xyno_rust/lsp_status.lua"), "\n")
     H.no_match(src, "new_timer", true)

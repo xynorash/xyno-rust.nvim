@@ -619,7 +619,8 @@ function M.defaults(meta)
 end
 
 --- Run the terminal: the same one-at-a-time bottom terminal as :RustTargets.
-local function open(argv, env, root)
+local open
+function open(argv, env, root)
   local Snacks = require("xyno_rust.deps").snacks()
   if not Snacks then
     return
@@ -630,6 +631,17 @@ local function open(argv, env, root)
   end
   M._last_term =
     Snacks.terminal.open(argv, { cwd = root, env = env, auto_close = false, win = { position = "bottom" } })
+  require("xyno_rust.run_term").attach(M._last_term, {
+    cwd = root,
+    label = table.concat(argv, " "),
+    rerun = function()
+      require("xyno_rust.trust").require(root, table.concat(argv, " "), function(ok)
+        if ok then
+          open(argv, env, root)
+        end
+      end)
+    end,
+  })
   return M._last_term
 end
 -- specs replace this to see what would run

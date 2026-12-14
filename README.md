@@ -28,7 +28,7 @@ No other plugin is required. The profile entries of `:RustTargets` and the profi
   "xynorash/xyno-rust.nvim",
   dependencies = { "folke/snacks.nvim" }, -- pickers and terminals
   ft = "rust",
-  cmd = { "RustContext", "RustTargets", "RustRun", "RustRunLast", "RustRename", "RustUsages", "RustProfile", "TokioConsole", "RustTools", "RustRoutes", "RustNew", "RustRestart", "RustTrust", "ActJob" },
+  cmd = { "RustContext", "RustTargets", "RustRunCurrent", "RustRun", "RustRunLast", "RustRename", "RustUsages", "RustProfile", "TokioConsole", "RustTools", "RustRoutes", "RustNew", "RustRestart", "RustTrust", "ActJob" },
   opts = {},
   keys = {
     { "<leader>rF", "<cmd>RustContext<cr>", ft = "rust", desc = "Cargo features / target" },
@@ -88,7 +88,9 @@ No global keymap is set by default. `keymaps = true` maps these, buffer-local in
 | --- | --- |
 | `:RustContext` | Pick Cargo features (multi-select with `<Tab>`), then a target; applies it to the running rust-analyzer and bacon-ls and stores it for the workspace. |
 | `:RustContext show` / `reset` | Print the context of this workspace / forget the stored choice. |
-| `:RustTargets` | Pick a target of the workspace (bin, example, test, bench, lib) and run, test, build, bench or profile it in a bottom terminal. |
+| `:RustTargets` | Pick a target of the workspace (bin, example, test, bench, lib) and run, test, build, bench or profile it in a bottom terminal. The target of the current file comes first (so it is preselected), run before test before build; profilers last. |
+| `:RustRunCurrent` | Run the current file's target without a picker: a binary or example runs, a test or bench target is tested, a library's tests run. In a buffer that belongs to no target (the run terminal, `Cargo.toml`) the last run is repeated. `<leader>r.` with `keymaps = true`. |
+| run terminal keys | In the terminal of `:RustTargets`, `:RustRunCurrent` and `:RustRun`: `r` run again, `s` stop, `e` compiler errors, warnings and panics to the quickfix list, `q` hide. The window bar shows them. While the program runs press `<Esc><Esc>` first; a finished terminal is in normal mode already. |
 | `:RustRun [name]` | Run configurations, saved per project (name, cargo command, target, program arguments, cargo arguments, environment variables, optional profiler). No name: a picker (`<CR>` runs, `<C-e>` edits, `<C-x>` deletes, "+ new configuration..." makes one with a few prompts); the first time it offers one run configuration per binary / example and "test all". See "Run configurations". |
 | `:RustActions` / `:RustRefactor` | Code actions at the cursor or selection in a picker, each with the diff it would make as a preview (computed from the action's own edit, after `codeAction/resolve`); `:RustRefactor` lists only `refactor.*` (extract, inline, rewrite). The chosen action's edit is applied as plain text (snippet tab stops are dropped, their default text stays), then its command. |
 | `:RustFixAll` | Apply rust-analyzer's *preferred* quick fixes for the diagnostics of the buffer as one text edit (one undo step): rust-analyzer has no `source.fixAll`. Details below. |
@@ -96,7 +98,7 @@ No global keymap is set by default. `keymaps = true` maps these, buffer-local in
 | `:RustRunShare name` | Copy a personal run configuration into `.xynovim/run.toml` (to commit it). See "Shared run configurations". |
 | `:RustRename [name]` | Rename with a preview: every file, every single edit and every file move with its own tick box, the current and the resulting file side by side; applying is one undo step across all files. See "Rename preview". |
 | `:RustRenameUndo` / `:RustRenameRedo` | Take the last previewed rename back / again from anywhere (`u` / `<C-r>` do it in the files it touched). |
-| `:RustUsages` | Usages of the symbol under the cursor in the whole workspace, grouped code / imports / tests / docs, with a summary in the title. |
+| `:RustUsages` | Usages of the symbol under the cursor in the whole workspace, grouped code / imports / tests / docs, with a summary in the title. Test code is recognised from the syntax tree (`#[cfg(test)]`, `#[test]`, test-only files, not only `tests/`). `<a-x>` hides or shows usages in tests, `<a-o>` imports: hidden ones stay in the count and the title says so. The count is only complete when rust-analyzer's `references.excludeImports` / `excludeTests` are off (their default). |
 | `:RustProfile [file]` / `record [target] [-- args]` / `test` / `heat` / `clear` / `stop` | Record a target under Linux `perf` and browse it without leaving the editor. See "Profiling". |
 | `:TokioConsole [check \| address]` | Checks tokio / console-subscriber / `--cfg tokio_unstable` / the init call / the `tokio-console` binary, prints what is missing with the line to add, and launches `tokio-console` when all is there. A debug session in a `#[tokio::main]` file gets a one-time hint. A debugger shows threads, not tokio tasks. |
 | mouse click on a lens | Clicking rust-analyzer's "Run" / "Debug" lens line (virtual line above a function) runs that lens; other clicks are normal. Module `lens`. |

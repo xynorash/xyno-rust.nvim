@@ -109,49 +109,99 @@ end
 -- ----------------------------------------------------- usages, grouped (project-wide)
 
 M.GROUPS = { "code", "import", "tests", "docs" }
+--- The row of the declaration (`all_usages({ declaration = true })`): listed first, not a usage.
+M.DECLARATION = "decl"
+
+--- Groups that are counted but not listed (`M.toggle_group`): nothing is left out of the count, and the view
+--- says what is hidden. Kept for the session.
+---@type table<string, boolean>
+M.hidden = {}
+
+--- Hide or show a group; returns whether it is hidden now.
+---@param group string one of M.GROUPS
+function M.toggle_group(group)
+  M.hidden[group] = not M.hidden[group] or nil
+  return M.hidden[group] == true
+end
 
 --- Which group a usage belongs to (the JetBrains Find window groups by usage type and by file kind):
---- `import` = a `use` line, `docs` = a doc comment line, `tests` = a file under tests/ or benches/
---- (or an example), else `code`.
+--- `docs` = a doc comment line, `tests` = test code (a file under tests/, benches/ or examples/, or, from the
+--- syntax tree, a `#[cfg(test)]` / `#[test]` item or test-only file), `import` = a `use` declaration, else `code`.
 ---@param path string
 ---@param text string the source line
-function M.usage_group(path, text)
+---@param ctx? { use?: boolean, test?: boolean } what the syntax tree says about the position (usage_context.lua)
+function M.usage_group(path, text, ctx)
   if text:match("^%s*///") or text:match("^%s*//!") then
     return "docs"
-  elseif text:match("^%s*pub%s*%(?[%w%s]*%)?%s*use%s") or text:match("^%s*use%s") then
-    return "import"
-  elseif path:match("/tests/") or path:match("/benches/") or path:match("/examples/") or path:match("^tests/") then
+  elseif
+    (ctx and ctx.test)
+    or path:match("/tests/")
+    or path:match("/benches/")
+    or path:match("/examples/")
+    or path:match("^tests/")
+  then
     return "tests"
+  elseif (ctx and ctx.use) or text:match("^%s*pub%s*%(?[%w%s]*%)?%s*use%s") or text:match("^%s*use%s") then
+    return "import"
   end
   return "code"
 end
 
---- Reference locations -> items sorted by group, file, line, and the summary line.
+--- The lines of a file that exists (nil otherwise), without making a buffer for a path that is not there.
+local function lines_of_path(lines_of, path)
+  if not vim.uv.fs_stat(path) then
+    return nil
+  end
+  return lines_of(uri_of.from_fname(path))
+end
+
+--- Reference locations -> items sorted by group, file, line, and the summary line. Every location is counted;
+--- those of a hidden group are left out of the items and named in the summary.
 ---@param locs table[] LSP Locations
 ---@param lines_of fun(uri: string): string[]  the lines of a file
 ---@param rel fun(path: string): string
-function M.group_usages(locs, lines_of, rel)
+---@param opts? { hide?: table<string, boolean>, encoding?: string, declarations?: table[] }
+function M.group_usages(locs, lines_of, rel, opts)
+  opts = opts or {}
+  local hide = opts.hide or {}
+  local context = require("xyno_rust.usage_context")
   local items, counts, files = {}, {}, {}
+  local per_file, test_files = {}, {}
   for _, g in ipairs(M.GROUPS) do
     counts[g] = 0
+  end
+  local function read(path)
+    return lines_of_path(lines_of, path)
   end
   for _, l in ipairs(locs) do
     local uri = l.uri or l.targetUri
     local range = l.range or l.targetSelectionRange
-    local path = rel(uri_of.to_fname(uri))
-    local text = (lines_of(uri)[range.start.line + 1] or "")
-    local g = M.usage_group("/" .. path, text)
+    local fname = uri_of.to_fname(uri)
+    local path = rel(fname)
+    local file = per_file[uri]
+    if not file then
+      local lines = lines_of(uri)
+      file = { lines = lines, at = context.of(lines), test = context.test_only_file(fname, read, test_files) }
+      per_file[uri] = file
+    end
+    local text = file.lines[range.start.line + 1] or ""
+    local ok, col = pcall(vim.str_byteindex, text, opts.encoding or "utf-16", range.start.character, false)
+    local ctx = file.at(range.start.line, ok and col or range.start.character)
+    ctx.test = ctx.test or file.test
+    local g = M.usage_group("/" .. path, text, ctx)
     counts[g] = counts[g] + 1
     files[path] = true
-    items[#items + 1] = {
-      group = g,
-      path = path,
-      lnum = range.start.line + 1,
-      col = range.start.character,
-      text = vim.trim(text),
-      uri = uri,
-      range = range,
-    }
+    if not hide[g] then
+      items[#items + 1] = {
+        group = g,
+        path = path,
+        lnum = range.start.line + 1,
+        col = range.start.character,
+        text = vim.trim(text),
+        uri = uri,
+        range = range,
+      }
+    end
   end
   local order = {}
   for i, g in ipairs(M.GROUPS) do
@@ -166,14 +216,37 @@ function M.group_usages(locs, lines_of, rel)
     end
     return a.lnum < b.lnum
   end)
-  local nfiles = vim.tbl_count(files)
-  local parts = {}
-  for _, g in ipairs(M.GROUPS) do
-    if counts[g] > 0 then
-      parts[#parts + 1] = ("%s %d"):format(g, counts[g])
+  for i = #(opts.declarations or {}), 1, -1 do
+    local d = opts.declarations[i]
+    local uri = d.uri or d.targetUri
+    local range = d.targetSelectionRange or d.range
+    local listed = vim.iter(items):any(function(it)
+      return it.uri == uri and it.range.start.line == range.start.line
+    end)
+    if not listed then
+      table.insert(items, 1, {
+        group = M.DECLARATION,
+        path = rel(uri_of.to_fname(uri)),
+        lnum = range.start.line + 1,
+        col = range.start.character,
+        text = vim.trim(lines_of(uri)[range.start.line + 1] or ""),
+        uri = uri,
+        range = range,
+      })
     end
   end
-  return items, ("%d usage(s) in %d file(s): %s"):format(#items, nfiles, table.concat(parts, ", "))
+  local shown, hidden = {}, {}
+  for _, g in ipairs(M.GROUPS) do
+    if counts[g] > 0 then
+      local list = hide[g] and hidden or shown
+      list[#list + 1] = ("%s %d"):format(g, counts[g])
+    end
+  end
+  local summary = ("%d usage(s) in %d file(s): %s"):format(#locs, vim.tbl_count(files), table.concat(shown, ", "))
+  if #hidden > 0 then
+    summary = summary .. (#shown > 0 and "; " or "") .. "hidden: " .. table.concat(hidden, ", ")
+  end
+  return items, summary
 end
 
 --- Specs replace these two.
@@ -182,6 +255,16 @@ function M.request_references(buf, client, cb)
   params.context = { includeDeclaration = false }
   client:request("textDocument/references", params, function(err, res)
     cb(res, err)
+  end, buf)
+end
+
+function M.request_declaration(buf, client, cb)
+  local params = vim.lsp.util.make_position_params(0, client.offset_encoding)
+  client:request("textDocument/definition", params, function(_, res)
+    if type(res) == "table" and not vim.islist(res) then
+      res = { res }
+    end
+    cb(res or {})
   end, buf)
 end
 
@@ -194,8 +277,84 @@ function M.file_lines(uri)
   return ok and lines or {}
 end
 
+--- Show the picker for the references `res` of `word`. Called again when a group is hidden or shown from inside
+--- the picker, without asking the server again.
+local function show(res, declarations, word, encoding, opts)
+  local loaded, status = pcall(require, "xyno_rust.lsp_status")
+  local loading = loaded and status.ra_loading(0)
+  local cwd = vim.fs.normalize(vim.fn.getcwd())
+  local function rel(p)
+    p = vim.fs.normalize(p)
+    return p:sub(1, #cwd + 1) == cwd .. "/" and p:sub(#cwd + 2) or p
+  end
+  local function group(hide)
+    return M.group_usages(res, M.file_lines, rel, { hide = hide, encoding = encoding, declarations = declarations })
+  end
+  local items, summary = group(M.hidden)
+  local listed = #items - (items[1] and items[1].group == M.DECLARATION and 1 or 0)
+  if listed == 0 then
+    -- everything is in hidden groups: list it anyway, never an empty view
+    vim.notify("xyno-rust: every usage is in a hidden group, showing all (" .. summary .. ")", vim.log.levels.INFO)
+    items, summary = group({})
+  end
+  if opts.jump_single and #res == 1 then
+    local it = items[#items]
+    local here = uri_of.to_fname(it.uri) == vim.api.nvim_buf_get_name(0)
+      and it.lnum == vim.api.nvim_win_get_cursor(0)[1]
+    if not here then
+      vim.lsp.util.show_document({ uri = it.uri, range = it.range }, encoding, { focus = true })
+      return
+    end
+  end
+  for _, it in ipairs(items) do
+    it.file = uri_of.to_fname(it.uri)
+    it.pos = { it.lnum, it.col }
+    it.line_text = it.text
+    it.text = ("%s %s:%d %s"):format(it.group, it.path, it.lnum, it.line_text)
+  end
+  local function toggle(group)
+    return function(picker)
+      picker:close()
+      M.toggle_group(group)
+      vim.schedule(function()
+        show(res, declarations, word, encoding, vim.tbl_extend("force", opts, { jump_single = false }))
+      end)
+    end
+  end
+  local keys = {
+    ["<a-x>"] = { "xyno_toggle_tests", mode = { "n", "i" }, desc = "Hide / show usages in tests" },
+    ["<a-o>"] = { "xyno_toggle_imports", mode = { "n", "i" }, desc = "Hide / show imports" },
+  }
+  local picker_opts = {
+    title = ("Usages of %s: %s%s"):format(word, summary, loading and " (still loading: may be incomplete)" or ""),
+    items = items,
+    format = function(item)
+      return {
+        { ("%-6s "):format(item.group), item.group == "code" and "DiagnosticOk" or "Comment" },
+        { item.path .. ":" .. item.lnum, "Directory" },
+        { "  " .. item.line_text },
+      }
+    end,
+    preview = "file",
+    -- side by side only where there is room for it: at 93 columns it cut the paths and the title. Narrower, the
+    -- picker's own configuration decides (snacks' default stacks the preview under the list).
+    layout = vim.o.columns >= 120 and { preset = "default", preview = true } or nil,
+    actions = { xyno_toggle_tests = toggle("tests"), xyno_toggle_imports = toggle("import") },
+    win = { input = { keys = keys }, list = { keys = keys } },
+  }
+  if opts.pick then
+    return opts.pick(items, picker_opts, summary)
+  end
+  local Snacks = require("xyno_rust.deps").snacks()
+  if Snacks then
+    Snacks.picker(picker_opts)
+  end
+end
+
 --- :RustUsages - every usage in the workspace, grouped (code / imports / tests / docs), a picker with the
---- summary in its title. opts.pick (specs): function(items, picker_opts).
+--- summary in its title; <a-x> / <a-o> in it hide or show tests / imports (counted either way).
+--- opts.jump_single: a single usage elsewhere is jumped to; opts.declaration: the declaration is listed too (not
+--- counted); opts.pick (specs): function(items, picker_opts, summary).
 function M.all_usages(opts)
   opts = opts or {}
   local buf = vim.api.nvim_get_current_buf()
@@ -212,37 +371,14 @@ function M.all_usages(opts)
           vim.log.levels.INFO
         )
       end
-      local cwd = vim.fs.normalize(vim.fn.getcwd())
-      local items, summary = M.group_usages(res, M.file_lines, function(p)
-        p = vim.fs.normalize(p)
-        return p:sub(1, #cwd + 1) == cwd .. "/" and p:sub(#cwd + 2) or p
+      if not opts.declaration then
+        return show(res, nil, word, client.offset_encoding, opts)
+      end
+      M.request_declaration(buf, client, function(declarations)
+        vim.schedule(function()
+          show(res, declarations, word, client.offset_encoding, opts)
+        end)
       end)
-      for _, it in ipairs(items) do
-        it.file = uri_of.to_fname(it.uri)
-        it.pos = { it.lnum, it.col }
-        it.line_text = it.text
-        it.text = ("%s %s:%d %s"):format(it.group, it.path, it.lnum, it.line_text)
-      end
-      local picker_opts = {
-        title = ("Usages of %s: %s"):format(word, summary),
-        items = items,
-        format = function(item)
-          return {
-            { ("%-6s "):format(item.group), item.group == "code" and "DiagnosticOk" or "Comment" },
-            { item.path .. ":" .. item.lnum, "Directory" },
-            { "  " .. item.line_text },
-          }
-        end,
-        preview = "file",
-        layout = { preset = "default", preview = true },
-      }
-      if opts.pick then
-        return opts.pick(items, picker_opts, summary)
-      end
-      local Snacks = require("xyno_rust.deps").snacks()
-      if Snacks then
-        Snacks.picker(picker_opts)
-      end
     end)
   end)
 end

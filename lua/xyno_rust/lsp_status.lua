@@ -161,6 +161,14 @@ function M.explain(root, message)
   end, { refresh = true })
 end
 
+--- Whether the rust-analyzer of `bufnr` says it is still loading (its answers may be incomplete). False when
+--- nothing was reported.
+function M.ra_loading(bufnr)
+  local c = vim.lsp.get_clients({ bufnr = bufnr or 0, name = "rust-analyzer" })[1]
+  local s = c and state[c.id]
+  return s ~= nil and (s.quiescent == false or progress_text(s) ~= nil)
+end
+
 function M.rust_analyzer(bufnr)
   local c = vim.lsp.get_clients({ bufnr = bufnr or 0, name = "rust-analyzer" })[1]
   if not c then
@@ -336,7 +344,8 @@ function M.add_part(fn)
   end
 end
 
---- Combined lualine string ("" hides the component outside Rust buffers).
+--- Combined lualine string ("" hides the component outside Rust buffers). It is statusline syntax: a `%` in it
+--- ("Indexing 19%") is doubled, else Neovim rejects the whole line (E539).
 function M.component()
   local parts = {}
   for _, f in ipairs(extra) do
@@ -348,7 +357,7 @@ function M.component()
   for _, f in ipairs({ M.deps, M.rust_analyzer, M.bacon }) do
     parts[#parts + 1] = f()
   end
-  return table.concat(parts, " | ")
+  return (table.concat(parts, " | "):gsub("%%", "%%%%"))
 end
 
 --- Number of clients with remembered state (for the health check and the specs).

@@ -139,6 +139,13 @@ the current text, and an edit whose files changed meanwhile is refused as a
 whole. This covers |vim.lsp.buf.code_action()| and |vim.lsp.buf.rename()| too.
                                                         *xyno_rust.edit_guard*
 
+                                                              *:RustRunCurrent*
+:RustRunCurrent         Run the current file's cargo target (bin/example run,
+                        test/bench target tested, lib tests). Elsewhere the
+                        last run is repeated. In the run terminal: r rerun,
+                        s stop, e errors to quickfix, q hide (<Esc><Esc>
+                        first while the program runs).
+
                                                                      *:RustRun*
 :RustRun [name]         Run configurations saved per project: a named cargo
                         command with target, program arguments (after --),
@@ -169,6 +176,8 @@ whole. This covers |vim.lsp.buf.code_action()| and |vim.lsp.buf.rename()| too.
 
                                                                   *:RustUsages*
 :RustUsages             Workspace usages grouped code/import/tests/docs.
+                        <a-x> hides or shows tests, <a-o> imports (still
+                        counted, named in the title).
 
                                                                  *:RustProfile*
 :RustProfile [file]     Open a profile (perf script, collapsed stacks,
@@ -223,6 +232,7 @@ No key is set by default. With `keymaps = true`, buffer-local in Rust files:
 
     context       <leader>rF   |:RustContext|
     targets       <leader>rX   |:RustTargets|
+    run_current   <leader>r.   |:RustRunCurrent|
     tools         <leader>rZ   |:RustTools|
     routes        <leader>rN   |:RustRoutes|
     goto_super    <leader>ru   |xyno_rust.rust_nav|

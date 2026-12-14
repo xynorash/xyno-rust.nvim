@@ -855,3 +855,241 @@ describe("rust_tasks.doctests", function()
     H.eq(vim.log.levels.WARN, n.list[1].level)
   end)
 end)
+
+-- ================================================ 14. the current file's target: order, run current, repeat
+
+describe("the current file's target", function()
+  local function meta(dir)
+    local function t(kind, name, src)
+      return { name = name, kind = { kind }, src_path = dir .. "/" .. src }
+    end
+    return {
+      workspace_root = dir,
+      target_directory = dir .. "/target",
+      packages = {
+        {
+          name = "app",
+          manifest_path = dir .. "/Cargo.toml",
+          features = {},
+          targets = {
+            t("lib", "app", "src/lib.rs"),
+            t("bin", "app", "src/main.rs"),
+            t("bin", "tool", "src/bin/tool/main.rs"),
+            t("example", "demo", "examples/demo.rs"),
+            t("test", "it", "tests/it.rs"),
+            t("bench", "speed", "benches/speed.rs"),
+          },
+        },
+        {
+          name = "core",
+          manifest_path = dir .. "/crates/core/Cargo.toml",
+          features = {},
+          targets = { t("lib", "core", "crates/core/src/lib.rs") },
+        },
+      },
+    }
+  end
+
+  local function project()
+    local dir = vim.fs.normalize(vim.uv.fs_realpath(H.tmpdir()))
+    local function write(rel, lines)
+      vim.fn.mkdir(vim.fs.dirname(dir .. "/" .. rel), "p")
+      vim.fn.writefile(lines, dir .. "/" .. rel)
+    end
+    write("src/lib.rs", { "pub mod engine;" })
+    write("src/main.rs", { "mod cli;", "fn main() {}" })
+    write("src/cli.rs", { "" })
+    write("src/engine.rs", { "" })
+    write("src/bin/tool/main.rs", { "mod parts;", "fn main() {}" })
+    write("src/bin/tool/parts.rs", { "" })
+    write("crates/core/src/lib.rs", { "" })
+    write("crates/core/src/util.rs", { "" })
+    return dir
+  end
+
+  local function label(dir, file)
+    local t = tasks.current_target(meta(dir), dir .. "/" .. file)
+    return t and (t.kind .. " " .. t.name .. " (" .. t.package .. ")")
+  end
+
+  it("is the target whose root or directory holds the file, else who declares the module", function()
+    local dir = project()
+    H.eq("bin app (app)", label(dir, "src/main.rs"))
+    H.eq("lib app (app)", label(dir, "src/lib.rs"))
+    H.eq("bin app (app)", label(dir, "src/cli.rs"), "declared by main.rs")
+    H.eq("lib app (app)", label(dir, "src/engine.rs"), "declared by lib.rs")
+    H.eq("bin tool (app)", label(dir, "src/bin/tool/parts.rs"))
+    H.eq("example demo (app)", label(dir, "examples/demo.rs"))
+    H.eq("test it (app)", label(dir, "tests/it.rs"))
+    H.eq("bench speed (app)", label(dir, "benches/speed.rs"))
+    H.eq("lib core (core)", label(dir, "crates/core/src/util.rs"), "the innermost package")
+    H.is_nil(label(dir, "../elsewhere.rs"))
+  end)
+
+  it("its items come first in the picker, run before the rest; then the other run items; profilers last", function()
+    local dir = project()
+    local items = tasks.target_items(dir, meta(dir), dir .. "/src/bin/tool/parts.rs")
+    local texts = vim.tbl_map(function(i)
+      return i.text
+    end, items)
+    H.eq({
+      "run  bin tool (app)",
+      "test  bin tool (app)",
+      "build  bin tool (app)",
+      "samply  bin tool (app)",
+      "flamegraph  bin tool (app)",
+    }, vim.list_slice(texts, 1, 5))
+    H.eq({ "run  bin app (app)", "run  example demo (app)" }, vim.list_slice(texts, 6, 7))
+    H.match(texts[#texts], "^flamegraph")
+    -- with no current file the run items still come first
+    local plain = tasks.target_items(dir, meta(dir))
+    H.eq("run  bin app (app)", plain[1].text)
+    H.eq("run  bin tool (app)", plain[2].text)
+    H.eq(#items, #plain)
+  end)
+end)
+
+describe(":RustRunCurrent", function()
+  before_each(function()
+    H.need_rust()
+  end)
+
+  it("runs the current file's target, and repeats it from a buffer that has none", function()
+    with_ctx(nil)
+    local dir = open_all() -- src/main.rs of bin `tool`
+    local term = capture_term(nil)
+    tasks.last_run = nil
+    local cap = H.capture_notify()
+    restores[#restores + 1] = cap.restore
+    vim.cmd("enew")
+    vim.cmd("RustRunCurrent")
+    H.drain()
+    H.eq(0, #term.opened, "nothing to repeat yet")
+    H.match(cap.list[#cap.list].msg, "nothing to run", true)
+    H.open(dir .. "/src/main.rs")
+    vim.cmd("RustRunCurrent")
+    H.wait_for(function()
+      return #term.opened == 1
+    end, 20000, "the run terminal")
+    H.eq({ "cargo", "run", "-p", "rtt_all", "--bin", "tool", "--all-features" }, term.opened[1].cmd)
+    H.eq(dir, term.opened[1].opts.cwd)
+    H.open(dir .. "/Cargo.toml") -- no target of its own: the same again
+    vim.cmd("RustRunCurrent")
+    H.wait_for(function()
+      return #term.opened == 2
+    end, 20000, "repeated")
+    H.eq(term.opened[1].cmd, term.opened[2].cmd)
+    H.open(dir .. "/tests/it.rs") -- its own target again
+    vim.cmd("RustRunCurrent")
+    H.wait_for(function()
+      return #term.opened == 3
+    end, 20000, "the test target")
+    H.eq({ "cargo", "test", "-p", "rtt_all", "--test", "it", "--all-features" }, term.opened[3].cmd)
+  end)
+end)
+
+-- ================================================ 15. the run terminal
+
+describe("run terminal", function()
+  local run_term = require("xyno_rust.run_term")
+
+  it("errors: rustc / clippy locations and panics, also from lines the terminal wrapped", function()
+    local root = "/w"
+    local long = "error: this message is long enough to be wrapped by a narro"
+    local items = run_term.parse_errors({
+      "   Compiling app v0.1.0 (/w)",
+      "error[E0308]: mismatched types",
+      " --> src/main.rs:3:18",
+      "  |",
+      "note: a note with a location of its own",
+      "  --> src/other.rs:1:1",
+      "warning: unused variable: `x`",
+      "  --> crates/core/src/lib.rs:2:9",
+      'error: could not compile `app` (bin "app") due to 1 previous error',
+      "thread 'main' (123) panicked at src/main.rs:9:5:",
+      "index out of bounds: the len is 1 but the index is 4",
+      "thread 'old' panicked at 'boom', /abs/path.rs:4:2",
+      long,
+      "w terminal",
+      "  --> src/wrapped.rs:7:1",
+    }, root, #long)
+    H.eq(
+      {
+        { "/w/src/main.rs", 3, 18, "E", "[E0308] mismatched types" },
+        { "/w/crates/core/src/lib.rs", 2, 9, "W", "unused variable: `x`" },
+        { "/w/src/main.rs", 9, 5, "E", "panicked: index out of bounds: the len is 1 but the index is 4" },
+        { "/abs/path.rs", 4, 2, "E", "panicked: boom" },
+        { "/w/src/wrapped.rs", 7, 1, "E", "this message is long enough to be wrapped by a narrow terminal" },
+      },
+      vim.tbl_map(function(i)
+        return { i.filename, i.lnum, i.col, i.type, i.text }
+      end, items)
+    )
+  end)
+
+  it("r reruns, s stops, e sends the errors to the quickfix list; the keys are shown on the window", function()
+    H.need_posix("the run is a POSIX shell script")
+    local dir = vim.fs.normalize(vim.uv.fs_realpath(H.tmpdir()))
+    vim.fn.mkdir(dir .. "/src", "p")
+    vim.fn.writefile({ "fn main() {", "    oops", "}" }, dir .. "/src/main.rs")
+    local script = "echo 'error[E0425]: cannot find value `oops`'; echo ' --> src/main.rs:2:5'; sleep 30"
+    local runs = 0
+    local term
+    -- a real terminal behind what the module uses of a Snacks terminal (snacks.nvim is stubbed in this file)
+    local function start()
+      runs = runs + 1
+      if term and term:buf_valid() then
+        term:close()
+      end
+      vim.cmd("botright new")
+      local buf, win = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win()
+      vim.fn.jobstart({ "sh", "-c", script }, { cwd = dir, term = true })
+      term = {
+        buf = buf,
+        win = win,
+        opts = { wo = {} },
+        buf_valid = function()
+          return vim.api.nvim_buf_is_valid(buf)
+        end,
+        close = function()
+          vim.api.nvim_buf_delete(buf, { force = true })
+        end,
+      }
+      run_term.attach(term, { cwd = dir, label = "cargo run", rerun = start })
+    end
+    start()
+    vim.cmd("stopinsert")
+    local function press(key)
+      local m = vim.api.nvim_buf_call(term.buf, function()
+        return vim.fn.maparg(key, "n", false, true)
+      end)
+      H.ok(m.callback, "no " .. key .. " in the run terminal")
+      m.callback()
+    end
+    local bar = vim.wo[term.win].winbar
+    for _, part in ipairs({ "rerun", "stop", "errors", "cargo run" }) do
+      H.has(bar, part)
+    end
+    H.wait_for(function()
+      return table.concat(vim.api.nvim_buf_get_lines(term.buf, 0, -1, false), "\n"):find("src/main.rs:2:5", 1, true)
+    end, 10000, "output")
+    vim.fn.setqflist({}, "r")
+    press("e")
+    local qf = vim.fn.getqflist()
+    H.eq(1, #qf)
+    H.eq(2, qf[1].lnum)
+    H.eq(dir .. "/src/main.rs", vim.fs.normalize(vim.api.nvim_buf_get_name(qf[1].bufnr)))
+    vim.cmd("cclose")
+    local job = vim.b[term.buf].terminal_job_id
+    H.eq(-1, vim.fn.jobwait({ job }, 0)[1], "still running")
+    press("s")
+    H.wait_for(function()
+      return vim.fn.jobwait({ job }, 0)[1] ~= -1
+    end, 5000, "stopped")
+    H.ok(term:buf_valid(), "the output stays after stopping")
+    press("r")
+    H.eq(2, runs)
+    term:close()
+    vim.fn.setqflist({}, "r")
+  end)
+end)
