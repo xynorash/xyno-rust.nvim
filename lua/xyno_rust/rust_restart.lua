@@ -73,8 +73,10 @@ local function start(name, bufs)
 end
 
 --- on_exit callback for a server: records "stopped" on its buffers and
---- restarts it after an abnormal exit (graceful stops, `:lsp restart` and
---- quitting nvim exit with code 0 and signal 0 and are left alone).
+--- restarts it after an abnormal exit. A stop Neovim asked for is none, however
+--- the process went: `:lsp stop` / `:lsp restart` terminate a server that has
+--- not finished initialising (or ignores the shutdown request) with SIGTERM,
+--- which counted as a crash and ended in "keeps exiting ... giving up".
 function M.on_exit(name)
   return function(code, signal, client_id)
     if (code == 0 and signal == 0) or swept[client_id] then
@@ -83,6 +85,12 @@ function M.on_exit(name)
     -- runs in a fast event: read the buffers now (they are detached on the
     -- next tick), do the rest scheduled
     local client = vim.lsp.get_client_by_id(client_id)
+    local stopping = client ~= nil and client._is_stopping == true
+    -- SIGKILL during a stop is :RustRestart ending a hung server (kill_survivors): a fresh one is
+    -- started below, and it is not counted as a crash
+    if stopping and signal ~= 9 then
+      return
+    end
     local bufs = vim.tbl_keys(client and client.attached_buffers or {})
     vim.schedule(function()
       for _, b in ipairs(bufs) do
@@ -96,18 +104,20 @@ function M.on_exit(name)
       if vim.v.exiting ~= vim.NIL then
         return
       end
-      local now = os.time()
-      starts[name] = vim.tbl_filter(function(t)
-        return now - t < 60
-      end, starts[name] or {})
-      if #starts[name] >= 3 then
-        return vim.notify(
-          ("%s keeps exiting (code %s, signal %s); giving up. :RustRestart tries again."):format(name, code, signal),
-          vim.log.levels.ERROR
-        )
+      if not stopping then
+        local now = os.time()
+        starts[name] = vim.tbl_filter(function(t)
+          return now - t < 60
+        end, starts[name] or {})
+        if #starts[name] >= 3 then
+          return vim.notify(
+            ("%s keeps exiting (code %s, signal %s); giving up. :RustRestart tries again."):format(name, code, signal),
+            vim.log.levels.ERROR
+          )
+        end
+        table.insert(starts[name], now)
+        vim.notify(("%s exited (code %s, signal %s); restarting"):format(name, code, signal), vim.log.levels.WARN)
       end
-      table.insert(starts[name], now)
-      vim.notify(("%s exited (code %s, signal %s); restarting"):format(name, code, signal), vim.log.levels.WARN)
       -- the dead client is only dropped from the client list a tick later
       vim.defer_fn(function()
         start(name, bufs)

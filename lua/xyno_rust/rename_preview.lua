@@ -14,7 +14,9 @@
 -- code not compiling (the message says how much was left out).
 -- inc-rename (a live preview in the buffer) is still the better tool for a rename inside one file;
 -- this is for "what exactly will change in the other files".
+local uri_of = require("xyno_rust.uri")
 local am = require("xyno_rust.action_menu")
+local guard = require("xyno_rust.edit_guard")
 local txn = require("xyno_rust.rename_txn")
 
 local M = {}
@@ -51,7 +53,7 @@ function M.split(edit)
 end
 
 local function rel(uri)
-  local p = vim.fs.normalize(vim.uri_to_fname(uri))
+  local p = vim.fs.normalize(uri_of.to_fname(uri))
   local cwd = vim.fs.normalize(vim.fn.getcwd())
   local real = vim.uv.fs_realpath(cwd)
   for _, c in ipairs({ cwd, real and vim.fs.normalize(real) or cwd }) do
@@ -65,11 +67,11 @@ M.rel = rel
 
 --- The lines of a file as it is now (buffer when loaded, else disk).
 local function current_lines(uri)
-  local buf = vim.fn.bufnr(vim.uri_to_fname(uri))
+  local buf = vim.fn.bufnr(uri_of.to_fname(uri))
   if buf > 0 and vim.api.nvim_buf_is_loaded(buf) then
     return vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   end
-  local ok, lines = pcall(vim.fn.readfile, vim.uri_to_fname(uri))
+  local ok, lines = pcall(vim.fn.readfile, uri_of.to_fname(uri))
   return ok and lines or {}
 end
 M.current_lines = current_lines
@@ -225,7 +227,10 @@ function M.combine(items)
       elseif dc.textDocument and dc.edits then
         local edits = ticked(dc.edits)
         if #edits > 0 then
-          table.insert(out.documentChanges, { textDocument = dc.textDocument, edits = edits })
+          -- the preview compares the texts themselves before applying: the server's version number
+          -- would only make Neovim skip one file of the rename after an edit and its undo
+          local doc = { uri = dc.textDocument.uri, version = vim.NIL }
+          table.insert(out.documentChanges, { textDocument = doc, edits = edits })
         end
       end
     end
@@ -261,7 +266,7 @@ function M.apply(edit, enc)
 end
 
 local function stamp(uri)
-  local path = vim.uri_to_fname(uri)
+  local path = uri_of.to_fname(uri)
   local buf = vim.fn.bufnr(path)
   if buf > 0 and vim.api.nvim_buf_is_loaded(buf) then
     return table.concat(vim.api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
@@ -272,6 +277,10 @@ end
 --- Show the preview. opts.pick (specs): function(items, preview_opts) instead of the tab.
 function M.preview(edit, enc, name, opts)
   opts = opts or {}
+  local fits, why = guard.verify(edit)
+  if not fits then
+    return guard.refused(why)
+  end
   local items = M.items(edit, enc)
   if #items == 0 then
     return vim.notify("xyno-rust: the rename changes nothing", vim.log.levels.INFO)
@@ -358,6 +367,7 @@ function M.rename(new, opts)
       return
     end
     params.newName = name
+    local asked = guard.snapshot() -- the server computes the edit from this text
     client:request("textDocument/rename", params, function(err, edit)
       vim.schedule(function()
         if err then
@@ -366,7 +376,7 @@ function M.rename(new, opts)
         if not edit then
           return vim.notify("xyno-rust: nothing to rename here", vim.log.levels.INFO)
         end
-        M.preview(edit, enc, name, opts)
+        M.preview(guard.stamp(edit, asked), enc, name, opts)
       end)
     end, buf)
   end

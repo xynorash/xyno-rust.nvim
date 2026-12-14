@@ -172,3 +172,119 @@ describe("per-edit ticks", function()
     H.match(n.list[#n.list].msg, "changed since the preview", true)
   end)
 end)
+
+-- multi-file undo must not destroy what was written after the edit
+describe("undo / redo of file operations after the files moved on", function()
+  local txn = require("xyno_rust.rename_txn")
+
+  local function open_lib(dir)
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+  end
+  local function write_disk(dir, rel, lines)
+    vim.fn.writefile(lines, dir .. "/" .. rel)
+  end
+
+  it("a created file the user has written into since is kept", function()
+    local dir = H.fixture("rename-lab")
+    open_lib(dir)
+    local t = txn.apply({ documentChanges = { { kind = "create", uri = vim.uri_from_fname(dir .. "/src/new.rs") } } })
+    H.ok(disk(dir, "src/new.rs"))
+    write_disk(dir, "src/new.rs", { "pub fn work() {}" })
+    local n = H.capture_notify()
+    txn.undo(t)
+    H.eq("pub fn work() {}", disk(dir, "src/new.rs"))
+    H.match(n.list[#n.list].msg, "stay", true)
+  end)
+
+  it("a created file nobody touched is removed", function()
+    local dir = H.fixture("rename-lab")
+    open_lib(dir)
+    local uri = vim.uri_from_fname(dir .. "/src/new.rs")
+    local t = txn.apply({
+      documentChanges = {
+        { kind = "create", uri = uri },
+        { textDocument = { uri = uri, version = vim.NIL }, edits = { te(0, 0, 0, "pub fn fresh() {}\n") } },
+      },
+    })
+    H.match(disk(dir, "src/new.rs"), "fresh", true)
+    txn.undo(t)
+    H.is_nil(disk(dir, "src/new.rs"))
+  end)
+
+  it("a deleted file that was written anew is not overwritten by undo", function()
+    local dir = H.fixture("rename-lab")
+    open_lib(dir)
+    local t = txn.apply({ documentChanges = { { kind = "delete", uri = vim.uri_from_fname(dir .. "/src/util.rs") } } })
+    H.is_nil(disk(dir, "src/util.rs"))
+    write_disk(dir, "src/util.rs", { "// written after the delete" })
+    local n = H.capture_notify()
+    txn.undo(t)
+    H.eq("// written after the delete", disk(dir, "src/util.rs"))
+    H.match(n.list[#n.list].msg, "stay", true)
+  end)
+
+  it("redo does not delete a restored file that was changed", function()
+    local dir = H.fixture("rename-lab")
+    open_lib(dir)
+    local before = disk(dir, "src/util.rs")
+    local t = txn.apply({ documentChanges = { { kind = "delete", uri = vim.uri_from_fname(dir .. "/src/util.rs") } } })
+    txn.undo(t)
+    H.eq(before, disk(dir, "src/util.rs"))
+    write_disk(dir, "src/util.rs", { "// new work" })
+    txn.redo(t)
+    H.eq("// new work", disk(dir, "src/util.rs"))
+  end)
+end)
+
+describe("a preview answered for older text", function()
+  it("an edit and its undo between preview and confirm do not leave half a rename", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    local buf = vim.api.nvim_get_current_buf()
+    local version = vim.api.nvim_buf_get_changedtick(buf)
+    vim.lsp.util.buf_versions[buf] = version
+    edit.documentChanges[1].textDocument.version = version
+    local got = preview(edit)
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "x" })
+    vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
+    vim.lsp.util.buf_versions[buf] = vim.api.nvim_buf_get_changedtick(buf)
+    got.popts.confirm(nil, nil)
+    -- lib.rs had unsaved changes (the edit and its undo), so it is changed and left unsaved
+    H.eq("pub mod tools;", vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1])
+    H.match(disk(dir, "src/main.rs"), "rename_lab::tools::helper()", true)
+  end)
+
+  it(":RustRename drops an answer the buffer has outrun", function()
+    local dir, edit = crate()
+    vim.cmd("edit " .. vim.fn.fnameescape(dir .. "/src/lib.rs"))
+    local buf = vim.api.nvim_get_current_buf()
+    local answer, shown
+    local real = R.client
+    R.client = function()
+      return {
+        offset_encoding = "utf-16",
+        request = function(_, method, _, cb)
+          if method == "textDocument/rename" then
+            answer = function()
+              cb(nil, edit)
+            end
+          end
+        end,
+      }
+    end
+    local n = H.capture_notify()
+    R.rename("tools", {
+      pick = function()
+        shown = true
+      end,
+    })
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, { "// typed while the server worked" })
+    answer()
+    H.wait_for(function()
+      return #n.list > 0 or shown
+    end, 5000, "answer")
+    R.client = real
+    H.is_nil(shown, "no preview of a stale edit")
+    H.match(n.list[#n.list].msg, "changed", true)
+  end)
+end)

@@ -59,7 +59,7 @@ if not spec then
 end
 
 package.path = repo .. "/lua/?.lua;" .. repo .. "/lua/?/init.lua;" .. package.path
-for _, name in ipairs({ "helpers", "harness" }) do
+for _, name in ipairs({ "helpers", "harness", "fake_ra", "fake_bacon" }) do
   package.preload["xyno_rust_test." .. name] = function()
     return dofile(repo .. "/tests/" .. name .. ".lua")
   end

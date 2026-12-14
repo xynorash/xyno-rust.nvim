@@ -140,7 +140,21 @@ A context is `{ all = boolean, no_default = boolean, features = string[], target
 
 `:RustFixAll` applies only quick fixes rust-analyzer marks as preferred (remove an unused import, prefix an unused variable, remove a needless `mut`), never "ignore" or "allow" fixes, and only when the whole edit stays inside the buffer (no command, no file operation). Identical fixes are applied once; overlapping ones wait for the next run. It is one round: after the edit the diagnostics are stale until the next publish, so chaining is running it again.
 
-The reason for the care was measured: a quick-fix request for a stale diagnostic comes back as an edit for the *old* positions (three lines inserted above the code, and the fix deleted two of them). Diagnostics from `cargo check` (`rustc`, `clippy`, bacon-ls) describe the last saved text and do not move while you type, so with unsaved changes only rust-analyzer's own diagnostics are used and the others are reported as skipped ("save and run again"). The command also waits (up to 8 s) for rust-analyzer to be idle, as the statusline component sees it.
+With bacon-ls attached, clippy's machine-applicable fixes are applied in the same undo step, saved or not: the command first waits until a clippy run has read the very text that is in the buffer (a held change is sent at once), and when that does not happen within 60 s it applies rust-analyzer's fixes and says why clippy's were left out. When fixes of the two servers touch, one is applied and the other waits for the next run. bacon-ls only carries those fixes when it sends a lint's help as its own diagnostic (`cargo.separateChildDiagnostics = true`; with `relatedInformation` it sends none), so the configuration has to set that. It also reports rustc's character columns as protocol positions: the edit guard converts them, or a fix on a line with an emoji would cut into the neighbouring characters.
+
+## Clippy as you type, and at once on save
+
+bacon-ls has one debounce for every change and a save does not end it. `require("xyno_rust.live_check").protect(client, ms)` (a bacon-ls client configured with `updateOnInsertDebounceMillis = 0`; call it from `on_init`) keeps the quiet period on the editor's side: the newest text of each file is sent after `ms` without a change, or immediately on save. Cargo runs as often as before.
+
+The reason for the care was measured: a quick-fix request for a stale diagnostic comes back as an edit for the *old* positions (three lines inserted above the code, and the fix deleted two of them). Diagnostics from `cargo check` (`rustc`, `clippy`, bacon-ls) describe the last saved text and do not move while you type, so with unsaved changes only rust-analyzer's own diagnostics are used and the others are reported as skipped ("save and run again"). The command also waits (up to 8 s) for rust-analyzer to be idle, as the statusline component sees it, and right after `:w` for the check that reads the saved text (it asks for one itself when the save starts none).
+
+## No edit for a text it was not computed for
+
+A save is not enough: for a moment after `:w` rust-analyzer still serves the fix of the previous check, with no document version. `xyno_rust.edit_guard` (always on after `setup()`) covers every consumer, Neovim's own `vim.lsp.buf.code_action` and `rename` and rustaceanvim included:
+
+- requests to rust-analyzer and bacon-ls that answer with edits are stamped with the state of the buffers when they were sent;
+- compiler quick fixes are handed out only when the check provably read the current text (the file equals the buffer, no check is running, the newest finished check started after the file last changed, and the quoted source lines match; for bacon-ls: nothing typed since it reported and no change still held back);
+- `apply_workspace_edit` refuses, as a whole, an edit one of whose files changed since it was asked for or is older than the version the server named (Neovim itself checks only the first file).
 
 ## Rename preview
 
