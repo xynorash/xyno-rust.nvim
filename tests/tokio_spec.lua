@@ -99,10 +99,11 @@ describe(":TokioConsole", function()
     })
     local bin = d .. "/bin"
     vim.fn.mkdir(bin, "p")
-    vim.fn.writefile({ "#!/bin/sh" }, bin .. "/tokio-console")
-    vim.fn.setfperm(bin .. "/tokio-console", "rwxr-xr-x")
+    local exe = bin .. (H.is_win and "/tokio-console.cmd" or "/tokio-console")
+    vim.fn.writefile({ H.is_win and "@echo off" or "#!/bin/sh" }, exe)
+    vim.fn.setfperm(exe, "rwxr-xr-x")
     local path = vim.env.PATH
-    vim.env.PATH = bin .. ":" .. path
+    vim.env.PATH = bin .. (H.is_win and ";" or ":") .. path
     vim.cmd("cd " .. vim.fn.fnameescape(d))
     vim.cmd("edit " .. vim.fn.fnameescape(d .. "/src/main.rs"))
     vim.cmd("TokioConsole http://127.0.0.1:6670")

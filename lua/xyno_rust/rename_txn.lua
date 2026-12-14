@@ -152,6 +152,42 @@ local function separate_undo_block(buf)
   vim.bo[buf].undolevels = vim.bo[buf].undolevels
 end
 
+--- The loaded file buffers under `old` (a file or a directory), with the names a move to `new` gives them.
+local function buffers_under(old, new)
+  local out = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.fs.normalize(vim.api.nvim_buf_get_name(buf))
+    local under = name == old or vim.startswith(name, old .. "/")
+    if under and vim.api.nvim_buf_is_loaded(buf) and vim.bo[buf].buftype == "" then
+      out[#out + 1] = { buf = buf, from = name, to = new .. name:sub(#old + 1) }
+    end
+  end
+  return out
+end
+
+--- Move `buf` (the file `from`) to `to` when the file moved there and the buffer did not follow. Neovim's own
+--- rename leaves it behind on Windows (vim.lsp.util.rename, 0.12 and 0.13, splits fs_realpath's backslashed
+--- path at "/" and finds no buffer under it), and its next :write would bring the old file back.
+function M.follow(buf, from, to)
+  if not (vim.api.nvim_buf_is_valid(buf) and vim.api.nvim_buf_is_loaded(buf)) then
+    return
+  end
+  if vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) ~= from or exists(from) or not exists(to) then
+    return
+  end
+  local old_name = vim.api.nvim_buf_get_name(buf)
+  local ok, err = pcall(vim.api.nvim_buf_call, buf, function()
+    vim.cmd("silent keepalt saveas! " .. vim.fn.fnameescape(to))
+  end)
+  if not ok then
+    return notify(("%s was moved; its buffer keeps the old name: %s"):format(from, err), vim.log.levels.WARN)
+  end
+  local left = vim.fn.bufnr("^" .. vim.fn.fnameescape(old_name) .. "$")
+  if left > 0 and left ~= buf then
+    pcall(vim.api.nvim_buf_delete, left, { force = true }) -- :saveas keeps the old name as an alternate buffer
+  end
+end
+
 -- ------------------------------------------------------------------- apply
 
 --- Apply `edit` and remember how to take it back.
@@ -258,9 +294,20 @@ function M.apply(edit, enc, opts)
     end
   end
 
+  -- the open buffers of everything a rename op moves
+  local moving = {}
+  for _, rec in ipairs(txn.ops) do
+    if rec.old then
+      vim.list_extend(moving, buffers_under(real(rec.old), rec.new))
+    end
+  end
+
   local apply = opts.apply or vim.lsp.util.apply_workspace_edit
   quietly(function()
     apply(edit, enc)
+    for _, m in ipairs(moving) do
+      M.follow(m.buf, m.from, m.to)
+    end
   end)
 
   -- which file operations really happened (Neovim skips a rename whose target exists, and says so)
@@ -380,8 +427,12 @@ local function move_file(from, to)
     notify(("%s was not moved back to %s: it is not as the rename left it"):format(from, to), vim.log.levels.WARN)
     return false
   end
+  local moving = buffers_under(real(from), vim.fs.normalize(to))
   quietly(function()
     vim.lsp.util.rename(from, to)
+    for _, m in ipairs(moving) do
+      M.follow(m.buf, m.from, m.to)
+    end
   end)
   return exists(to) and not exists(from)
 end

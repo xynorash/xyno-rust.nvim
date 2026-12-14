@@ -372,30 +372,35 @@ end
 
 -- ------------------------------------------------------------------ fix all
 
---- The text edits of a resolved action when it is safe to merge: only this buffer, no file operations,
---- no command. nil otherwise. (Another spelling of the buffer's URI counts: bacon-ls encodes its own.)
-local function buffer_edits(a, uri)
-  local function here(u)
-    if u == uri then
-      return true
-    end
-    local ok, path = pcall(uri_of.to_fname, u)
-    local ok2, own = pcall(uri_of.to_fname, uri)
-    return ok and ok2 and vim.fs.normalize(path) == vim.fs.normalize(own)
+--- Whether the server's URI `u` names the file of `uri`. Each server writes a URI its own way (bacon-ls
+--- encodes its own; on Windows rust-analyzer writes the drive letter in lower case) where Neovim keeps the
+--- buffer's spelling: the file decides, not the strings. A URI that names no file matches only itself.
+local function same_file(u, uri)
+  if u == uri then
+    return true
   end
+  local ok, path = pcall(uri_of.to_fname, u)
+  local ok2, own = pcall(uri_of.to_fname, uri)
+  local pathid = require("xyno_rust.pathid")
+  return ok and ok2 and pathid.real(path) == pathid.real(own)
+end
+
+--- The text edits of a resolved action when it is safe to merge: only this buffer, no file operations,
+--- no command. nil otherwise.
+local function buffer_edits(a, uri)
   if not a.edit or (a.command and a.command.command) then
     return nil
   end
   local edit = M.plain_edit(a.edit)
   local edits
   for _, dc in ipairs(edit.documentChanges or {}) do
-    if dc.kind or not dc.textDocument or not here(dc.textDocument.uri) then
+    if dc.kind or not dc.textDocument or not same_file(dc.textDocument.uri, uri) then
       return nil
     end
     edits = vim.list_extend(edits or {}, dc.edits)
   end
   for u, e in pairs(edit.changes or {}) do
-    if not here(u) then
+    if not same_file(u, uri) then
       return nil
     end
     edits = vim.list_extend(edits or {}, e)

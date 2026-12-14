@@ -26,7 +26,9 @@ end
 local function load(opts)
   local dir, text = fixture()
   local p = assert(P.parse(text, nil, vim.tbl_extend("force", { root = dir }, opts or {})))
-  return p, dir, vim.uv.fs_realpath(dir) .. "/src/work.rs", vim.uv.fs_realpath(dir) .. "/src/main.rs"
+  -- the profile keys its files in one spelling (forward slashes on Windows too)
+  local real = vim.fs.normalize(vim.uv.fs_realpath(dir))
+  return p, dir, real .. "/src/work.rs", real .. "/src/main.rs"
 end
 
 local function samples_of(text)
@@ -144,13 +146,13 @@ describe("the list view", function()
     local view = vim.api.nvim_get_current_win()
     goto_line(buf, "src/work.rs:5")
     H.feed("o")
-    H.match(vim.api.nvim_buf_get_name(0), "src/work%.rs")
+    H.match(vim.fs.normalize(vim.api.nvim_buf_get_name(0)), "src/work%.rs")
     H.eq(5, vim.api.nvim_win_get_cursor(0)[1])
     H.ok(vim.api.nvim_get_current_win() ~= view, "the view stays")
     vim.api.nvim_set_current_win(view)
     goto_line(buf, "hotpath::main")
     H.feed("o")
-    H.match(vim.api.nvim_buf_get_name(0), "src/main%.rs")
+    H.match(vim.fs.normalize(vim.api.nvim_buf_get_name(0)), "src/main%.rs")
   end)
 
   it("i shows who calls the function, i again hides it", function()
@@ -190,7 +192,7 @@ describe("the list view", function()
     end
     H.ok(at6, "line 6 of main.rs has heat")
     H.eq("▍", vim.trim(at6.sign_text))
-    local call = p.lines[vim.uv.fs_realpath(dir) .. "/src/main.rs"][6]
+    local call = p.lines[vim.fs.normalize(vim.uv.fs_realpath(dir)) .. "/src/main.rs"][6]
     H.match(at6.virt_text[1][1], ("total %.1f%%%%"):format(100 * call.total / p.samples))
     -- a file opened afterwards gets it too
     vim.cmd("wincmd t")
@@ -263,7 +265,7 @@ describe("flame view", function()
     H.eq("hotpath::main", c.top().name)
     onto("hotpath::work::spin")
     H.feed("o")
-    H.match(vim.api.nvim_buf_get_name(0), "src/work%.rs")
+    H.match(vim.fs.normalize(vim.api.nvim_buf_get_name(0)), "src/work%.rs")
     H.eq(5, vim.api.nvim_win_get_cursor(0)[1])
     vim.api.nvim_set_current_win(win)
     H.feed("b")

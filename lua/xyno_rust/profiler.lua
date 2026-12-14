@@ -43,7 +43,7 @@ end
 --- "collapsed" | "perf" | nil, from the first lines.
 function M.detect(text)
   local lines = {}
-  for line in text:gmatch("[^\n]+") do
+  for line in text:gmatch("[^\r\n]+") do -- a file that went through Windows has CRLF ends
     lines[#lines + 1] = line
     if #lines >= 60 then
       break
@@ -181,6 +181,9 @@ function Parser:step(budget_ns)
   while self.pos <= n do
     local e = text:find("\n", self.pos, true) or n + 1
     local line = text:sub(self.pos, e - 1)
+    if line:byte(-1) == 13 then
+      line = line:sub(1, -2) -- CRLF
+    end
     self.pos = e + 1
     self:line(line)
     count = count + 1
@@ -506,7 +509,7 @@ function M.time(profile, count)
 end
 
 local function rel(path)
-  return vim.fn.fnamemodify(path, ":~:.")
+  return require("xyno_rust.fsutil").slash(vim.fn.fnamemodify(path, ":~:."))
 end
 
 --- Lines of the view and, per line, what it stands for: { kind = "hot"|"line"|"node", name, node, path, line }.
@@ -1078,11 +1081,7 @@ function M.command(args)
     vim.ui.select(found, {
       prompt = "Profile",
       format_item = function(f)
-        return ("%s  (%s, %d KB)"):format(
-          vim.fn.fnamemodify(f.path, ":~:."),
-          os.date("%Y-%m-%d %H:%M", f.mtime),
-          f.size / 1024
-        )
+        return ("%s  (%s, %d KB)"):format(rel(f.path), os.date("%Y-%m-%d %H:%M", f.mtime), f.size / 1024)
       end,
     }, function(f)
       if f then
