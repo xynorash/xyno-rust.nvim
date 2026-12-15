@@ -1066,7 +1066,7 @@ describe("run terminal", function()
       H.ok(m.callback, "no " .. key .. " in the run terminal")
       m.callback()
     end
-    local bar = vim.wo[term.win].winbar
+    local bar = vim.api.nvim_eval_statusline(vim.wo[term.win].winbar, { winid = term.win, use_winbar = true }).str
     for _, part in ipairs({ "rerun", "stop", "errors", "cargo run" }) do
       H.has(bar, part)
     end

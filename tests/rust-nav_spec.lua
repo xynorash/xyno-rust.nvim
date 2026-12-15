@@ -336,6 +336,23 @@ describe("grouped usages (:RustUsages)", function()
     H.eq("code", N.usage_group("/src/a.rs", "let y = Y::new();"))
   end)
 
+  it("the title fits the picker: at 93 columns its start (what was asked for) is never cut", function()
+    local long = "12 usage(s) in 4 file(s): code 8, imports 2, docs 2; hidden: tests 5, imports 3"
+    for _, cols in ipairs({ 200, 120, 93, 80, 60 }) do
+      for _, loading in ipairs({ false, true }) do
+        local title = N.title("Connection", long, loading, cols)
+        local width = cols >= 120 and math.floor(cols * 0.8) or math.min(cols, math.max(80, math.floor(cols / 2)))
+        H.ok(vim.fn.strdisplaywidth(title) <= math.max(width - 12, 24), cols .. ": " .. title)
+        H.eq("Usages of Connection", title:sub(1, 20), cols .. ": " .. title)
+      end
+    end
+    -- room enough: nothing is shortened
+    H.eq("Usages of x: 1 usage(s) in 1 file(s): code 1", N.title("x", "1 usage(s) in 1 file(s): code 1", false, 93))
+    H.match(N.title("x", "1 usage(s) in 1 file(s): code 1", true, 200), "(still loading: may be incomplete)", true)
+    -- a long name: it goes before the counts do
+    H.match(N.title(("w"):rep(40), long, false, 93), "^Usages of w+\u{2026}: ")
+  end)
+
   it("group_usages orders by group, file, line and summarises", function()
     local function loc(path, line)
       return {
@@ -633,7 +650,11 @@ describe("grouped usages while rust-analyzer is still loading", function()
       end, 3000, "picker")
       return got
     end
+    local wide = vim.o.columns
+    vim.o.columns = 200
     H.match(title(), "still loading: may be incomplete", true)
+    vim.o.columns = wide
+    H.match(title(), "loading", true) -- shortened in a narrow editor, never dropped
     -- the side-by-side layout is forced only in a wide editor
     local columns = vim.o.columns
     local function layout()

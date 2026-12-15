@@ -277,6 +277,46 @@ function M.file_lines(uri)
   return ok and lines or {}
 end
 
+--- The picker's title, shortened until it fits a picker on a screen `columns` wide. Snacks centres a title
+--- that is too long and cuts it on BOTH sides, so at 93 columns the start ("Usages of x") was gone. The
+--- order of giving up: the loading note, the file count, the name of the item, the end of the summary.
+---@param word string
+---@param summary string
+---@param loading boolean
+---@param columns? integer
+function M.title(word, summary, loading, columns)
+  columns = columns or vim.o.columns
+  -- snacks' vertical layout (under 120 columns): half the screen, 80 at least; the border, the padding and
+  -- the picker's flags ("i a") take about 12 of it
+  local width = columns >= 120 and math.floor(columns * 0.8) or math.min(columns, math.max(80, math.floor(columns / 2)))
+  local budget = math.max(width - 12, 24)
+  local function make(w, sum, note)
+    return ("Usages of %s: %s%s"):format(w, sum, note)
+  end
+  local function fits(t)
+    return vim.fn.strdisplaywidth(t) <= budget
+  end
+  local sum = summary
+  local note = loading and " (still loading: may be incomplete)" or ""
+  local t = make(word, sum, note)
+  if not fits(t) and loading then
+    note = " (loading)"
+    t = make(word, sum, note)
+  end
+  if not fits(t) then
+    sum = sum:gsub(" in %d+ file%(s%)", "")
+    t = make(word, sum, note)
+  end
+  if not fits(t) and vim.fn.strchars(word) > 14 then
+    word = vim.fn.strcharpart(word, 0, 13) .. "\u{2026}"
+    t = make(word, sum, note)
+  end
+  while not fits(t) and vim.fn.strchars(t) > 1 do
+    t = vim.fn.strcharpart(t, 0, vim.fn.strchars(t) - 2) .. "\u{2026}"
+  end
+  return t
+end
+
 --- Show the picker for the references `res` of `word`. Called again when a group is hidden or shown from inside
 --- the picker, without asking the server again.
 local function show(res, declarations, word, encoding, opts)
@@ -326,7 +366,7 @@ local function show(res, declarations, word, encoding, opts)
     ["<a-o>"] = { "xyno_toggle_imports", mode = { "n", "i" }, desc = "Hide / show imports" },
   }
   local picker_opts = {
-    title = ("Usages of %s: %s%s"):format(word, summary, loading and " (still loading: may be incomplete)" or ""),
+    title = M.title(word, summary, loading, vim.o.columns),
     items = items,
     format = function(item)
       return {

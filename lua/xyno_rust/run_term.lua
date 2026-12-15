@@ -77,18 +77,82 @@ function M.parse_errors(lines, root, width)
   return items
 end
 
-local function hint(label)
-  local function key(k, what)
-    return ("%%#Special#%s%%* %s"):format(k, what)
-  end
-  return (" %s  %s  %s  %s  (<Esc><Esc> first while it runs)  %%<%s"):format(
-    key("r", "rerun"),
-    key("s", "stop"),
-    key("e", "errors to quickfix"),
-    key("q", "hide"),
-    (label or ""):gsub("%%", "%%%%")
-  )
+local function esc(text)
+  return (text:gsub("%%", "%%%%"))
 end
+
+--- The winbar of a run terminal for a window `width` columns wide. The keys come first and are never cut;
+--- the label (the command) is last and loses its END when there is no room (its beginning says what runs;
+--- a `%<` cut took the beginning away: "<rface eth0" at 93 columns). Narrower, the note about <Esc><Esc>
+--- goes first, then the long key names get short ones.
+---@param label? string
+---@param width? integer
+---@return string
+function M.bar(label, width)
+  label = (label or ""):gsub("[\r\n]+", " ")
+  width = width or vim.o.columns
+  local variants = {
+    { { "r", "rerun" }, { "s", "stop" }, { "e", "errors to quickfix" }, { "q", "hide" }, note = true },
+    { { "r", "rerun" }, { "s", "stop" }, { "e", "errors to quickfix" }, { "q", "hide" } },
+    { { "r", "rerun" }, { "s", "stop" }, { "e", "errors" }, { "q", "hide" } },
+    { { "r", "rerun" }, { "s", "stop" }, { "e", "qf" }, { "q", "hide" } },
+  }
+  local function build(v, text)
+    local marked, plain = { " " }, " "
+    for k, key in ipairs(v) do
+      local sep = k > 1 and "  " or ""
+      marked[#marked + 1] = ("%s%%#Special#%s%%* %s"):format(sep, key[1], key[2])
+      plain = plain .. sep .. key[1] .. " " .. key[2]
+    end
+    if v.note then
+      marked[#marked + 1] = "  (<Esc><Esc> first while it runs)"
+      plain = plain .. "  (<Esc><Esc> first while it runs)"
+    end
+    if text ~= "" then
+      marked[#marked + 1] = "  " .. esc(text)
+      plain = plain .. "  " .. text
+    end
+    return table.concat(marked), vim.fn.strdisplaywidth(plain)
+  end
+  for _, v in ipairs(variants) do
+    local bar, w = build(v, label)
+    if w <= width then
+      return bar
+    end
+  end
+  -- no variant holds the whole label: the first with room for a useful part of it, else the shortest keys
+  local chosen = variants[#variants]
+  for _, v in ipairs(variants) do
+    local _, base = build(v, "")
+    if width - base - 2 >= 24 then
+      chosen = v
+      break
+    end
+  end
+  local _, base = build(chosen, "")
+  local room = width - base - 2
+  if label == "" or room < 4 then
+    return (build(chosen, ""))
+  end
+  local cut = vim.fn.strcharpart(label, 0, room - 1)
+  while vim.fn.strdisplaywidth(cut) > room - 1 and #cut > 0 do
+    cut = vim.fn.strcharpart(cut, 0, vim.fn.strchars(cut) - 1)
+  end
+  return (build(chosen, cut .. "\u{2026}"))
+end
+
+--- 'winbar' expression of a run terminal: sized for the window it is drawn in.
+function M.winbar()
+  local win = tonumber(vim.g.statusline_winid) or 0
+  if not vim.api.nvim_win_is_valid(win) then
+    return ""
+  end
+  local buf = vim.api.nvim_win_get_buf(win)
+  local ok, label = pcall(vim.api.nvim_buf_get_var, buf, "xyno_run_label")
+  return M.bar(ok and label or "", vim.api.nvim_win_get_width(win))
+end
+
+local BAR = "%{%v:lua.require'xyno_rust.run_term'.winbar()%}"
 
 --- Put the run keys on a terminal (a Snacks terminal: `buf`, `win`, `opts`).
 ---@param term table
@@ -122,7 +186,8 @@ function M.attach(term, spec)
     vim.cmd("copen")
   end, "Run: errors to quickfix")
 
-  local bar = hint(spec.label)
+  vim.b[buf].xyno_run_label = spec.label or ""
+  local bar = BAR
   if term.opts and term.opts.wo then
     term.opts.wo.winbar = bar -- kept when the window is hidden and shown again
   end
