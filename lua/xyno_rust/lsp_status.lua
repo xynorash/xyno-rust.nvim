@@ -161,6 +161,14 @@ function M.explain(root, message)
   end, { refresh = true })
 end
 
+--- Whether the rust-analyzer of `bufnr` says it is still loading (its answers may be incomplete). False when
+--- nothing was reported.
+function M.ra_loading(bufnr)
+  local c = vim.lsp.get_clients({ bufnr = bufnr or 0, name = "rust-analyzer" })[1]
+  local s = c and state[c.id]
+  return s ~= nil and (s.quiescent == false or progress_text(s) ~= nil)
+end
+
 function M.rust_analyzer(bufnr)
   local c = vim.lsp.get_clients({ bufnr = bufnr or 0, name = "rust-analyzer" })[1]
   if not c then
@@ -230,7 +238,7 @@ end
 local function ra_idle(root)
   local any = false
   for _, c in ipairs(vim.lsp.get_clients({ name = "rust-analyzer" })) do
-    local r = require("xyno_rust.fsutil").slash(c.config and c.config.root_dir)
+    local r = require("xyno_rust.rust_context").canon(c.config and c.config.root_dir)
     if not r or root:sub(1, #r + 1) == r .. "/" or r:sub(1, #root + 1) == root .. "/" or r == root then
       any = true
       if state[c.id] == nil or state[c.id].quiescent ~= true then
@@ -253,6 +261,7 @@ end
 --- Ends the pending resolution of `root` (all of them without argument) and closes its timers.
 function M.deps_clear(root)
   if root then
+    root = require("xyno_rust.rust_context").canon(root)
     stop_timers(deps[root])
     deps[root] = nil
   else
@@ -271,6 +280,7 @@ end
 ---@param root string workspace root
 ---@param buf integer? the manifest buffer (its wipe ends the wait)
 function M.deps_begin(root, buf)
+  root = require("xyno_rust.rust_context").canon(root) -- one key, one spelling to compare names with
   local token = {}
   local busy = false
   for _, c in ipairs(vim.lsp.get_clients({ name = "rust-analyzer" })) do
@@ -302,7 +312,7 @@ function M.deps(bufnr)
   if next(deps) == nil then
     return nil
   end
-  local name = require("xyno_rust.fsutil").slash(vim.api.nvim_buf_get_name(bufnr or 0))
+  local name = require("xyno_rust.rust_context").canon(vim.api.nvim_buf_get_name(bufnr or 0))
   for root in pairs(deps) do
     if name:sub(1, #root + 1) == root .. "/" then
       return "deps resolving"
@@ -314,7 +324,7 @@ end
 --- rust-analyzer reported its status: ends the waits it has finished.
 local function deps_status(client, quiescent)
   for root, d in pairs(deps) do
-    local r = require("xyno_rust.fsutil").slash(client.config and client.config.root_dir)
+    local r = require("xyno_rust.rust_context").canon(client.config and client.config.root_dir)
     if not r or root:sub(1, #r + 1) == r .. "/" or r:sub(1, #root + 1) == root .. "/" or r == root then
       if quiescent == false then
         d.busy = true
@@ -334,7 +344,8 @@ function M.add_part(fn)
   end
 end
 
---- Combined lualine string ("" hides the component outside Rust buffers).
+--- Combined lualine string ("" hides the component outside Rust buffers). It is statusline syntax: a `%` in it
+--- ("Indexing 19%") is doubled, else Neovim rejects the whole line (E539).
 function M.component()
   local parts = {}
   for _, f in ipairs(extra) do
@@ -346,7 +357,7 @@ function M.component()
   for _, f in ipairs({ M.deps, M.rust_analyzer, M.bacon }) do
     parts[#parts + 1] = f()
   end
-  return table.concat(parts, " | ")
+  return (table.concat(parts, " | "):gsub("%%", "%%%%"))
 end
 
 --- Number of clients with remembered state (for the health check and the specs).

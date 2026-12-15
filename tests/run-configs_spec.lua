@@ -202,6 +202,16 @@ describe("build", function()
       meta
     )
     H.eq("samply", s.tool)
+    if H.is_win then -- no sh: the same two steps through xyno_rust.build_then
+      local build = { "cargo", "build", "--profile", "profiling" }
+      vim.list_extend(build, R.PROFILING_FLAGS)
+      vim.list_extend(build, { "-p", "p", "--bin", "tool" })
+      H.eq(
+        require("xyno_rust.build_then").argv(build, { "samply", "record", "/t/profiling/tool.exe", "a;", "b" }),
+        s.argv
+      )
+      return
+    end
     H.eq("sh", s.argv[1])
     H.match(s.argv[3], "'cargo' 'build' '--profile' 'profiling'", true)
     H.match(s.argv[3], 'exec samply record "$@"', true)
@@ -213,13 +223,20 @@ describe("build", function()
     function()
       local meta =
         { target_directory = "/t", packages = { { name = "p", targets = { { name = "tool", kind = { "bin" } } } } } }
-      local s = R.build(
+      local s, err = R.build(
         { name = "n", cmd = "run", package = "p", bin = "tool", args = "a; $(id)", profiler = "perf" },
         {},
         meta
       )
+      if H.is_win then -- there is no perf outside Linux: said so, and nothing is built
+        H.is_nil(s)
+        H.match(err, "perf is a Linux tool: use the samply profiler on Windows", true)
+        return
+      end
       H.eq("perf", s.tool)
-      H.match(s.argv[3], "perf record -F 999 --call-graph dwarf", true)
+      -- user space only, chains by frame pointer: what an ordinary user may record (profile-record_spec runs it)
+      H.match(s.argv[3], "perf record -F 999 --call-graph=fp -e task-clock:u --user-callchains", true)
+      H.match(s.argv[3], "-Cforce-frame-pointers=yes", true)
       H.match(s.argv[3], "'/t/xyno-profile'", true)
       H.match(s.argv[3], "perf script -i '/t/xyno-profile'/perf.data > '/t/xyno-profile'/perf.script", true)
       H.eq({ "/t/profiling/tool", "a;", "$(id)" }, vim.list_slice(s.argv, 5))
@@ -432,6 +449,7 @@ describe(":RustRun", function()
     vim.list_extend(argv, R.PROFILING_FLAGS)
     local r = vim.system(argv, { cwd = dir, text = true }):wait(180000)
     H.eq(0, r.code, r.stderr)
-    H.ok(vim.uv.fs_stat(dir .. "/target/profiling/prof_rc"), "binary in target/profiling")
+    local exe = dir .. "/target/profiling/prof_rc" .. (H.is_win and ".exe" or "")
+    H.ok(vim.uv.fs_stat(exe), "binary in target/profiling")
   end)
 end)

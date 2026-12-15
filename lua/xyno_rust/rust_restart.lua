@@ -31,6 +31,20 @@ local locks = {} -- workspace root -> Cargo.lock signature (kept while clippy is
 local swept = {} -- client ids stopped by sweep(): their exit is not a crash
 local SERVER_EXES = { ["rust-analyzer"] = true, ["bacon-ls"] = true }
 
+--- Paths are compared in one spelling, rust_context's (Windows: buffers are D:\..., roots d:/...;
+--- elsewhere the path is untouched), and a root may begin with a drive letter.
+local function norm(p)
+  return require("xyno_rust.rust_context").canon(p)
+end
+
+local function absolute(p)
+  return p ~= nil and (p:sub(1, 1) == "/" or p:match("^%a:[/\\]") ~= nil)
+end
+
+local function under(file, root)
+  return vim.startswith(norm(file), norm(root) .. "/")
+end
+
 local function bacon_clients()
   return vim.lsp.get_clients({ name = "bacon_ls" })
 end
@@ -59,8 +73,10 @@ local function start(name, bufs)
 end
 
 --- on_exit callback for a server: records "stopped" on its buffers and
---- restarts it after an abnormal exit (graceful stops, `:lsp restart` and
---- quitting nvim exit with code 0 and signal 0 and are left alone).
+--- restarts it after an abnormal exit. A stop Neovim asked for is none, however
+--- the process went: `:lsp stop` / `:lsp restart` terminate a server that has
+--- not finished initialising (or ignores the shutdown request) with SIGTERM,
+--- which counted as a crash and ended in "keeps exiting ... giving up".
 function M.on_exit(name)
   return function(code, signal, client_id)
     if (code == 0 and signal == 0) or swept[client_id] then
@@ -69,6 +85,12 @@ function M.on_exit(name)
     -- runs in a fast event: read the buffers now (they are detached on the
     -- next tick), do the rest scheduled
     local client = vim.lsp.get_client_by_id(client_id)
+    local stopping = client ~= nil and client._is_stopping == true
+    -- SIGKILL during a stop is :RustRestart ending a hung server (kill_survivors): a fresh one is
+    -- started below, and it is not counted as a crash
+    if stopping and signal ~= 9 then
+      return
+    end
     local bufs = vim.tbl_keys(client and client.attached_buffers or {})
     vim.schedule(function()
       for _, b in ipairs(bufs) do
@@ -82,18 +104,20 @@ function M.on_exit(name)
       if vim.v.exiting ~= vim.NIL then
         return
       end
-      local now = os.time()
-      starts[name] = vim.tbl_filter(function(t)
-        return now - t < 60
-      end, starts[name] or {})
-      if #starts[name] >= 3 then
-        return vim.notify(
-          ("%s keeps exiting (code %s, signal %s); giving up. :RustRestart tries again."):format(name, code, signal),
-          vim.log.levels.ERROR
-        )
+      if not stopping then
+        local now = os.time()
+        starts[name] = vim.tbl_filter(function(t)
+          return now - t < 60
+        end, starts[name] or {})
+        if #starts[name] >= 3 then
+          return vim.notify(
+            ("%s keeps exiting (code %s, signal %s); giving up. :RustRestart tries again."):format(name, code, signal),
+            vim.log.levels.ERROR
+          )
+        end
+        table.insert(starts[name], now)
+        vim.notify(("%s exited (code %s, signal %s); restarting"):format(name, code, signal), vim.log.levels.WARN)
       end
-      table.insert(starts[name], now)
-      vim.notify(("%s exited (code %s, signal %s); restarting"):format(name, code, signal), vim.log.levels.WARN)
       -- the dead client is only dropped from the client list a tick later
       vim.defer_fn(function()
         start(name, bufs)
@@ -118,7 +142,8 @@ end
 --- HEAD of the git repo holding `root`: the branch's commit, or the HEAD
 --- file itself when detached. nil outside a plain git directory.
 local function git_head(root)
-  local git = vim.fs.find(".git", { upward = true, path = root, type = "directory" })[1]
+  -- follow: Neovim 0.13 matches a symlinked .git as type "link", not "directory"
+  local git = vim.fs.find(".git", { upward = true, path = root, type = "directory", follow = true })[1]
   if not git then
     return nil
   end
@@ -167,7 +192,7 @@ function M.check_shadow()
   local restart = false
   for _, c in ipairs(bacon_clients()) do
     local root = c.config.root_dir
-    if root and root:sub(1, 1) == "/" then
+    if absolute(root) then
       local live = live_sig(root)
       if live ~= "-" and lives[root] and lives[root] ~= live then
         restart = true
@@ -199,7 +224,7 @@ local function relevant(file)
   end
   for _, c in ipairs(bacon_clients()) do
     local root = c.config.root_dir
-    if root and file:sub(1, #root + 1) == root .. "/" then
+    if root and under(file, root) then
       return true
     end
   end
@@ -218,13 +243,13 @@ local function orphan_rust_buffer()
       vim.api.nvim_buf_is_loaded(b)
       and vim.bo[b].filetype == "rust"
       and vim.bo[b].buftype == ""
-      and name:sub(1, 1) == "/"
-      and not name:find("/%.cargo/registry/")
-      and not name:find("/%.cargo/git/")
-      and not name:find("/%.rustup/")
+      and absolute(name)
+      and not norm(name):find("/%.cargo/registry/")
+      and not norm(name):find("/%.cargo/git/")
+      and not norm(name):find("/%.rustup/")
     then
       local root = rc.root(name, { nowait = true }) -- (every focus event: never wait for cargo here)
-      if root and root:sub(1, 1) == "/" and vim.uv.fs_stat(root .. "/Cargo.toml") then
+      if absolute(root) and vim.uv.fs_stat(root .. "/Cargo.toml") then
         return true
       end
     end
@@ -237,7 +262,7 @@ local function server_root(file)
   for _, name in ipairs({ "bacon_ls", "rust-analyzer" }) do
     for _, c in ipairs(vim.lsp.get_clients({ name = name })) do
       local root = c.config.root_dir
-      if root and root:sub(1, 1) == "/" and file:sub(1, #root + 1) == root .. "/" then
+      if absolute(root) and under(file, root) then
         return root
       end
     end

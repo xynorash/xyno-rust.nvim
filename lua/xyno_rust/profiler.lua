@@ -1,19 +1,25 @@
--- An in-editor profile view: hot functions and a foldable call tree, built from what a profiler wrote to disk.
+-- An in-editor profile view: record a target under Linux perf, then browse hot functions, hot source
+-- lines, the call tree (self and total), who calls a function, a flame view, and per-line heat in the
+-- source buffers, with a jump from any of them to the line.
 --
---   :RustProfile [file]      open `file`, or pick one of the profiles found under the project
---   :RustProfile record      (see run_configs: profiler = "perf") how the file is made
+--   :RustProfile [file]          open `file`, or pick one of the profiles found under the project
+--   :RustProfile record [name]   build a target and record it (profile_record.lua)
+--   :RustProfile test            record the test under the cursor
+--   :RustProfile heat | clear    show / hide the per-line heat of the last profile
+--   :RustProfile stop            stop a running recording (the profile then opens)
 --
 -- Formats read (detected from the content, no external tool needed for these two):
---   * `perf script` output (what `perf script -i perf.data` prints: one block per sample, frames callee first)
+--   * `perf script` output, with source lines when it has them (-F ...,srcline); what :RustProfile record
+--     writes
 --   * collapsed ("folded") stacks, one `a;b;c 123` line per distinct stack: the input of flamegraph.pl,
 --     what inferno-collapse-* and `cargo flamegraph`'s folded files contain
 --   * `perf.data` itself: converted with `perf script -i` (needs perf; the workspace must be trusted, because
 --     perf parses a file that came with the repository)
--- NOT read: samply's JSON (it is symbolicated by `samply load` in a browser UI; no stable symbol-bearing
--- format was available here to test against), callgrind, pprof.
+-- NOT read: samply's JSON (it is symbolicated by `samply load` in a browser UI), callgrind, pprof.
 --
 -- Parsing is incremental (a time budget per slice), so a profile of tens of megabytes does not freeze the
--- editor. Times are sample counts; with `perf record -F N` that is proportional to CPU time.
+-- editor. Counts are samples; with a clock event (task-clock, cpu-clock) they are also CPU time.
+local uri_of = require("xyno_rust.uri")
 local M = {}
 
 M.MAX_BYTES = 512 * 1024 * 1024
@@ -29,7 +35,7 @@ function M.clean(name)
   if name == "" then
     return "[unknown]"
   end
-  return (name:gsub(";", ":"))
+  return (name:gsub("[;\31]", ":"))
 end
 
 -- ----------------------------------------------------------------- formats
@@ -37,7 +43,7 @@ end
 --- "collapsed" | "perf" | nil, from the first lines.
 function M.detect(text)
   local lines = {}
-  for line in text:gmatch("[^\n]+") do
+  for line in text:gmatch("[^\r\n]+") do -- a file that went through Windows has CRLF ends
     lines[#lines + 1] = line
     if #lines >= 60 then
       break
@@ -57,21 +63,37 @@ function M.detect(text)
 end
 
 --- Incremental parser: `parse_start(text, kind)` returns an object whose `:step(budget_ns)` returns true when
---- done; `.stacks` maps "root;...;leaf" to a count.
+--- done; `.stacks` maps "root;...;leaf" to a count. A frame with a source line is
+--- "name\31file\31line\31inlined" inside the key, one without is just its name.
 local Parser = {}
 Parser.__index = Parser
 
 function M.parse_start(text, kind)
-  return setmetatable({ text = text, kind = kind, pos = 1, stacks = {}, samples = 0, frames = nil, bad = 0 }, Parser)
+  return setmetatable(
+    { text = text, kind = kind, pos = 1, stacks = {}, samples = 0, frames = nil, bad = 0, period = 0, timed = 0 },
+    Parser
+  )
+end
+
+local function token(f)
+  if not f.file and not f.inl then
+    return f.name
+  end
+  return table.concat({ f.name, (f.file or ""):gsub("[;\31]", ":"), f.line or 0, f.inl and 1 or 0 }, "\31")
 end
 
 function Parser:flush()
   local f = self.frames
   if f and #f > 0 then
+    -- the outermost "[unknown]" frames are the unwinder running off the stack's end, not callers
+    local last = #f
+    while last > 1 and f[last].name == "[unknown]" do
+      last = last - 1
+    end
     -- callee first in perf script: reverse into root -> leaf
     local rev = {}
-    for i = #f, 1, -1 do
-      rev[#rev + 1] = f[i]
+    for i = last, 1, -1 do
+      rev[#rev + 1] = token(f[i])
     end
     local key = table.concat(rev, ";")
     self.stacks[key] = (self.stacks[key] or 0) + 1
@@ -80,63 +102,116 @@ function Parser:flush()
   self.frames = nil
 end
 
+--- "sym (dso)" of a frame line. The symbol may itself hold parentheses (`fn() -> ()`), a dso is a path,
+--- a [bracketed] pseudo file, or the word "inlined".
+local function frame(line)
+  local rest = line:match("^%s+%x+%s+(.-)%s*$")
+  if not rest then
+    return nil
+  end
+  local sym, dso = rest:match("^(.-)%s%((/.*)%)$")
+  if not sym then
+    sym, dso = rest:match("^(.*)%s%((%[[^%]]*%])%)$")
+  end
+  if not sym then
+    sym, dso = rest:match("^(.*)%s%((inlined)%)$")
+  end
+  if not sym then
+    sym, dso = rest:match("^(.*)%s%(([^()]*)%)$")
+  end
+  if not sym then
+    -- `perf script --inline -F ...` prints inlined frames without a dso
+    return { name = M.clean(rest), inl = true }
+  end
+  return { name = M.clean(sym), inl = dso == "inlined" or nil }
+end
+
+function Parser:line(line)
+  if self.kind == "collapsed" then
+    local stack, c = line:match("^(.-)%s+(%d+)%s*$")
+    if stack and stack ~= "" then
+      local parts = {}
+      for fr in stack:gmatch("[^;]+") do
+        parts[#parts + 1] = M.clean(fr)
+      end
+      local key = table.concat(parts, ";")
+      local w = tonumber(c)
+      self.stacks[key] = (self.stacks[key] or 0) + w
+      self.samples = self.samples + w
+    elseif line:match("%S") and not line:match("^#") then
+      self.bad = self.bad + 1
+    end
+    return
+  end
+  if line:match("^%s*$") then
+    return self:flush()
+  end
+  if not line:match("^%s") then
+    self:flush()
+    self.frames = {} -- header of a sample: "comm tid time: period event:"
+    local period, event = line:match("%s(%d+)%s+(%S+):%s*$")
+    if period and event:find("clock", 1, true) then
+      self.period = self.period + tonumber(period)
+      self.timed = self.timed + 1
+    end
+    return
+  end
+  -- "  path:line" or "  path:line (inlined)": where the frame above is
+  local file, lnum, inl = line:match("^  (%S.-):(%d+)(.*)$")
+  local last = self.frames and self.frames[#self.frames]
+  if file and last and (inl == "" or inl == " (inlined)") then
+    if tonumber(lnum) > 0 and file ~= "??" then
+      last.file, last.line = file, tonumber(lnum)
+    end
+    last.inl = last.inl or inl ~= "" or nil
+    return
+  end
+  local fr = frame(line)
+  if fr then
+    self.frames = self.frames or {}
+    self.frames[#self.frames + 1] = fr
+  end
+end
+
 function Parser:step(budget_ns)
   local t0 = vim.uv.hrtime()
-  local text, kind = self.text, self.kind
+  local text = self.text
   local n = #text
   local count = 0
   while self.pos <= n do
     local e = text:find("\n", self.pos, true) or n + 1
     local line = text:sub(self.pos, e - 1)
-    self.pos = e + 1
-    if kind == "collapsed" then
-      local stack, c = line:match("^(.-)%s+(%d+)%s*$")
-      if stack and stack ~= "" then
-        local parts = {}
-        for fr in stack:gmatch("[^;]+") do
-          parts[#parts + 1] = M.clean(fr)
-        end
-        local key = table.concat(parts, ";")
-        local w = tonumber(c)
-        self.stacks[key] = (self.stacks[key] or 0) + w
-        self.samples = self.samples + w
-      elseif line:match("%S") and not line:match("^#") then
-        self.bad = self.bad + 1
-      end
-    else
-      if line:match("^%s*$") then
-        self:flush()
-      elseif line:match("^%s") then
-        local sym = line:match("^%s+%x+%s+(.-)%s+%(.-%)%s*$") or line:match("^%s+%x+%s+(.-)%s*$")
-        if sym then
-          self.frames = self.frames or {}
-          self.frames[#self.frames + 1] = M.clean(sym)
-        end
-      else
-        self:flush()
-        self.frames = {} -- header of a sample
-      end
+    if line:byte(-1) == 13 then
+      line = line:sub(1, -2) -- CRLF
     end
+    self.pos = e + 1
+    self:line(line)
     count = count + 1
     if count % 256 == 0 and budget_ns and vim.uv.hrtime() - t0 > budget_ns then
       return false
     end
   end
-  if kind ~= "collapsed" then
+  if self.kind ~= "collapsed" then
     self:flush()
   end
   return true
 end
 
+--- The profile of a finished parser.
+function M.finish(parser, opts)
+  opts = vim.tbl_extend("keep", opts or {}, { unit_ns = parser.timed > 0 and parser.period / parser.timed or nil })
+  return M.build(parser.stacks, parser.samples, parser.kind, opts)
+end
+
 --- Parse everything at once (specs, small inputs).
-function M.parse(text, kind)
+function M.parse(text, kind, opts)
   kind = kind or M.detect(text)
   if not kind then
     return nil, "not a perf script or collapsed-stacks profile"
   end
   local p = M.parse_start(text, kind)
   p:step(nil)
-  return M.build(p.stacks, p.samples, kind)
+  return M.finish(p, opts)
 end
 
 -- ------------------------------------------------------------- aggregation
@@ -144,39 +219,227 @@ end
 ---@class XynoProfile
 ---@field samples integer
 ---@field kind string
----@field funcs table<string, { self: integer, total: integer }>
+---@field funcs table<string, { self: integer, total: integer, path?: string, line?: integer }>
 ---@field tree table
+---@field lines table<string, table<integer, { self: integer, total: integer }>>  by resolved path
+---@field unit_ns? number  nanoseconds one sample stands for (clock events)
 
-function M.build(stacks, samples, kind)
+--- Resolves a source path of the profile: absolute, or relative to the workspace `root`; nil when there is
+--- no such file. The second result says whether it is the workspace's own code.
+local function resolver(root)
+  local cache = {}
+  root = root and vim.fs.normalize(vim.uv.fs_realpath(root) or root)
+  return function(file)
+    local c = cache[file]
+    if not c then
+      local p = file
+      if not (p:sub(1, 1) == "/" or p:match("^%a:[/\\]")) then
+        p = root and (root .. "/" .. p) or nil
+      end
+      local real = p and vim.uv.fs_realpath(p)
+      real = real and vim.fs.normalize(real)
+      local user = false
+      if real and root and real:sub(1, #root + 1) == root .. "/" then
+        local rest = real:sub(#root + 1)
+        user = not rest:find("/target/", 1, true) and not rest:find("/.cargo/", 1, true)
+      end
+      c = { real, user }
+      cache[file] = c
+    end
+    return c[1], c[2]
+  end
+end
+
+--- Build a profile from the parser's stacks.
+---@param opts? { root?: string, fold?: boolean, unit_ns?: number }  fold (default true): inlined frames that
+---  are not workspace code (`<u64>::wrapping_add`, iterator adapters) count as the line that called them
+function M.build(stacks, samples, kind, opts)
+  opts = opts or {}
+  local fold = opts.fold ~= false
+  local resolve = resolver(opts.root)
   local root = { name = "(all)", total = 0, self = 0, children = {}, depth = 0 }
-  local funcs = {}
+  local funcs, lines = {}, {}
+  local tokens = {}
+  local function decode(tok)
+    local t = tokens[tok]
+    if not t then
+      local name, file, line, inl = tok:match("^(.-)\31(.-)\31(%d+)\31(%d)$")
+      if name then
+        t = { name = name, inl = inl == "1" }
+        if file ~= "" and tonumber(line) > 0 then
+          local path, user = resolve(file)
+          t.path, t.line, t.user = path, tonumber(line), user
+          t.external = not user
+        end
+      else
+        t = { name = tok }
+      end
+      tokens[tok] = t
+    end
+    return t
+  end
+  local function at_line(path, line)
+    local f = lines[path]
+    if not f then
+      f = {}
+      lines[path] = f
+    end
+    local l = f[line]
+    if not l then
+      l = { self = 0, total = 0 }
+      f[line] = l
+    end
+    return l
+  end
+  local paths = {} -- { names root -> leaf, count } after folding, for callers()
   for key, c in pairs(stacks) do
-    local seen = {}
+    local frames, names = {}, {}
+    for tok in key:gmatch("[^;]+") do
+      local t = decode(tok)
+      if not (fold and t.inl and t.external) then
+        frames[#frames + 1] = t
+        names[#names + 1] = t.name
+      end
+    end
+    paths[#paths + 1] = { names, c }
+    local seen, seen_line = {}, {}
     local node = root
     node.total = node.total + c
-    local last
-    for fr in key:gmatch("[^;]+") do
+    for i, t in ipairs(frames) do
+      local fr = t.name
       local ch = node.children[fr]
       if not ch then
         ch = { name = fr, total = 0, self = 0, children = {}, depth = node.depth + 1, parent = node }
         node.children[fr] = ch
       end
       ch.total = ch.total + c
+      ch.user = ch.user or t.user or nil
       node = ch
-      last = fr
+      local f = funcs[fr]
+      if not f then
+        f = { self = 0, total = 0, at = {} }
+        funcs[fr] = f
+      end
       if not seen[fr] then
         seen[fr] = true
-        local f = funcs[fr] or { self = 0, total = 0 }
-        funcs[fr] = f
         f.total = f.total + c
       end
+      if t.path then
+        f.user = f.user or t.user or nil
+        local k = t.line .. "\31" .. t.path
+        local a = f.at[k]
+        if not a then
+          a = { path = t.path, line = t.line, self = 0, total = 0 }
+          f.at[k] = a
+        end
+        a.total = a.total + c
+        if i == #frames then
+          a.self = a.self + c
+        end
+        if t.user and not seen_line[k] then
+          seen_line[k] = true
+          local l = at_line(t.path, t.line)
+          l.total = l.total + c
+        end
+      end
     end
-    if last then
+    local leaf = frames[#frames]
+    if leaf then
       node.self = node.self + c
-      funcs[last].self = funcs[last].self + c
+      funcs[leaf.name].self = funcs[leaf.name].self + c
+      if leaf.user then
+        local l = at_line(leaf.path, leaf.line)
+        l.self = l.self + c
+      end
     end
   end
-  return { samples = samples or root.total, kind = kind, funcs = funcs, tree = root }
+  -- where to jump for a function: the line it spends most in
+  for _, f in pairs(funcs) do
+    local best
+    for _, a in pairs(f.at) do
+      if
+        not best
+        or a.self > best.self
+        or (a.self == best.self and (a.total > best.total or (a.total == best.total and a.line < best.line)))
+      then
+        best = a
+      end
+    end
+    if best then
+      f.path, f.line = best.path, best.line
+    end
+    f.at = nil
+  end
+  return {
+    samples = samples or root.total,
+    kind = kind,
+    funcs = funcs,
+    tree = root,
+    lines = lines,
+    stacks = stacks,
+    paths = paths,
+    unit_ns = opts.unit_ns,
+    root = opts.root,
+    fold = fold,
+  }
+end
+
+--- The source lines with most samples (own code only).
+function M.hot_lines(profile, n)
+  local list = {}
+  for path, f in pairs(profile.lines or {}) do
+    for line, l in pairs(f) do
+      list[#list + 1] = { path = path, line = line, self = l.self, total = l.total }
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.self ~= b.self then
+      return a.self > b.self
+    end
+    if a.total ~= b.total then
+      return a.total > b.total
+    end
+    if a.path ~= b.path then
+      return a.path < b.path
+    end
+    return a.line < b.line
+  end)
+  if n and #list > n then
+    return vim.list_slice(list, 1, n)
+  end
+  return list
+end
+
+--- The inverted tree of one function: its callers, their callers, ... (`total` is the samples that went
+--- through that chain).
+function M.callers(profile, name)
+  local root = { name = name, total = 0, self = 0, children = {}, depth = 0, open = true }
+  for _, path in ipairs(profile.paths) do
+    local frames, c = path[1], path[2]
+    local at
+    for i = #frames, 1, -1 do
+      if frames[i] == name then
+        at = i
+        break
+      end
+    end
+    if at then
+      local node = root
+      node.total = node.total + c
+      for i = at - 1, 1, -1 do
+        local fr = frames[i]
+        local ch = node.children[fr]
+        if not ch then
+          ch = { name = fr, total = 0, self = 0, children = {}, depth = node.depth + 1, parent = node }
+          node.children[fr] = ch
+        end
+        ch.total = ch.total + c
+        ch.open = ch.depth < 3
+        node = ch
+      end
+    end
+  end
+  return root
 end
 
 --- The n hottest functions by self samples (ties: total, then name).
@@ -233,7 +496,23 @@ local function pct(x, total)
   return total > 0 and 100 * x / total or 0
 end
 
---- Lines of the view and, per line, what it stands for: { kind = "hot"|"node", name, node }.
+--- "1.23s" / "45ms" for `count` samples of a clock profile, "" otherwise.
+function M.time(profile, count)
+  if not profile.unit_ns then
+    return ""
+  end
+  local ms = count * profile.unit_ns / 1e6
+  if ms >= 1000 then
+    return ("%.2fs"):format(ms / 1000)
+  end
+  return ms >= 10 and ("%.0fms"):format(ms) or ("%.1fms"):format(ms)
+end
+
+local function rel(path)
+  return require("xyno_rust.fsutil").slash(vim.fn.fnamemodify(path, ":~:."))
+end
+
+--- Lines of the view and, per line, what it stands for: { kind = "hot"|"line"|"node", name, node, path, line }.
 function M.render(profile, opts)
   opts = opts or {}
   local total = math.max(profile.tree.total, 1)
@@ -242,41 +521,67 @@ function M.render(profile, opts)
     lines[#lines + 1] = text
     meta[#lines] = m or {}
   end
-  add(
-    ("Profile: %s   %d samples   (%s)"):format(
-      opts.title or "?",
-      profile.samples,
-      profile.kind == "perf" and "perf script" or "collapsed stacks"
-    )
+  local function time(count)
+    local t = count > 0 and M.time(profile, count) or ""
+    return t == "" and "" or ("  " .. t)
+  end
+  local head = ("Profile: %s   %d samples   (%s)"):format(
+    opts.title or "?",
+    profile.samples,
+    profile.kind == "perf" and "perf script" or "collapsed stacks"
   )
-  add("<CR> fold / jump to source   o jump   E expand all   C collapse   t toggle hot list   q close")
+  add(head .. time(profile.tree.total))
+  add("<CR> fold/jump o jump i callers f flame H heat I inline R again q close")
   add("")
+  local function func(name)
+    local f = profile.funcs[name]
+    return f and f.path and { path = f.path, line = f.line } or {}
+  end
   if opts.show_hot ~= false then
     add("Hot functions (self time)", { kind = "head" })
     add(("%7s %7s  %s"):format("self", "total", "function"), { kind = "head" })
     for _, f in ipairs(M.hot(profile, opts.top or 25)) do
       add(
-        ("%6.1f%% %6.1f%%  %s"):format(pct(f.self, total), pct(f.total, total), f.name),
-        { kind = "hot", name = f.name, self = f.self }
+        ("%6.1f%% %6.1f%%  %s"):format(pct(f.self, total), pct(f.total, total), f.name) .. time(f.self),
+        vim.tbl_extend("force", func(f.name), { kind = "hot", name = f.name, self = f.self })
       )
     end
     add("")
+    local hot = M.hot_lines(profile, opts.top_lines or 10)
+    if #hot > 0 then
+      add("Hot lines (self time)", { kind = "head" })
+      for _, l in ipairs(hot) do
+        add(
+          ("%6.1f%% %6.1f%%  %s:%d"):format(pct(l.self, total), pct(l.total, total), rel(l.path), l.line)
+            .. time(l.self),
+          { kind = "line", path = l.path, line = l.line }
+        )
+      end
+      add("")
+    end
   end
-  add("Call tree (total time, callers above callees)", { kind = "head" })
-  local function walk(node, indent)
+  local function walk(node, indent, of)
     for _, c in ipairs(sorted_children(node)) do
       local mark = next(c.children) and (c.open and "▾ " or "▸ ") or "  "
       add(
-        ("%6.1f%% %s%s%s"):format(pct(c.total, total), indent, mark, c.name)
-          .. (c.self > 0 and (" (self %.1f%%)"):format(pct(c.self, total)) or ""),
-        { kind = "node", name = c.name, node = c, self = c.self }
+        ("%6.1f%% %s%s%s"):format(pct(c.total, of), indent, mark, c.name)
+          .. (c.self > 0 and (" (self %.1f%%)"):format(pct(c.self, total)) or "")
+          .. time(c.total),
+        vim.tbl_extend("force", func(c.name), { kind = "node", name = c.name, node = c, self = c.self })
       )
       if c.open then
-        walk(c, indent .. "  ")
+        walk(c, indent .. "  ", of)
       end
     end
   end
-  walk(profile.tree, "")
+  if opts.callers then
+    local c = opts.callers
+    add(("Callers of %s (share of its %d samples; i hides)"):format(c.name, c.total), { kind = "head" })
+    walk(c, "", math.max(c.total, 1))
+    add("")
+  end
+  add("Call tree (total time, callers above callees)", { kind = "head" })
+  walk(profile.tree, "", total)
   return lines, meta
 end
 
@@ -325,7 +630,38 @@ function M.workspace_symbols(query, cb)
   end)
 end
 
-function M.jump(name)
+--- A window to show source in: an ordinary file window of this tab, else a new split left of the view.
+local function source_window()
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local buf = vim.api.nvim_win_get_buf(w)
+    if vim.bo[buf].buftype == "" and vim.api.nvim_win_get_config(w).relative == "" then
+      return vim.api.nvim_set_current_win(w)
+    end
+  end
+  vim.cmd("topleft vnew")
+end
+
+function M.open_at(path, line, col)
+  source_window()
+  vim.cmd("edit " .. vim.fn.fnameescape(path))
+  local n = vim.api.nvim_buf_line_count(0)
+  if not col then
+    col = #(vim.api.nvim_get_current_line():match("^%s*") or "")
+    pcall(vim.api.nvim_win_set_cursor, 0, { math.min(line, n), 0 })
+    col = #(vim.api.nvim_get_current_line():match("^%s*") or "")
+  end
+  pcall(vim.api.nvim_win_set_cursor, 0, { math.min(line, n), col })
+  vim.cmd("normal! zvzz")
+end
+
+--- To the source of a frame: its recorded line when the profile has one, else by symbol name.
+function M.jump(name, at)
+  if at and at.path and vim.uv.fs_stat(at.path) then
+    return M.open_at(at.path, at.line or 1)
+  end
+  if not name then
+    return
+  end
   local sym, container = M.symbol_of(name)
   if not sym then
     return vim.notify(("xyno-rust: no source location for %q"):format(name), vim.log.levels.INFO)
@@ -354,16 +690,7 @@ function M.jump(name)
       end
       local function go(s)
         local loc = s.location
-        -- jump in a window that is not the profile view
-        for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-          if vim.bo[vim.api.nvim_win_get_buf(w)].filetype ~= "xyno-profile" then
-            vim.api.nvim_set_current_win(w)
-            break
-          end
-        end
-        vim.cmd("edit " .. vim.fn.fnameescape(vim.uri_to_fname(loc.uri)))
-        pcall(vim.api.nvim_win_set_cursor, 0, { loc.range.start.line + 1, loc.range.start.character })
-        vim.cmd("normal! zz")
+        M.open_at(uri_of.to_fname(loc.uri), loc.range.start.line + 1, loc.range.start.character)
       end
       if #hits == 1 then
         return go(hits[1])
@@ -373,7 +700,7 @@ function M.jump(name)
         format_item = function(s)
           return ("%s  %s:%d"):format(
             s.containerName or "",
-            vim.fn.fnamemodify(vim.uri_to_fname(s.location.uri), ":~:."),
+            vim.fn.fnamemodify(uri_of.to_fname(s.location.uri), ":~:."),
             s.location.range.start.line + 1
           )
         end,
@@ -395,7 +722,7 @@ local function paint(buf, lines, meta)
   for i, m in ipairs(meta) do
     if m.kind == "head" then
       vim.api.nvim_buf_set_extmark(buf, ns, i - 1, 0, { line_hl_group = "Title" })
-    elseif m.kind == "hot" or m.kind == "node" then
+    elseif m.kind == "hot" or m.kind == "node" or m.kind == "line" then
       local p = tonumber(lines[i]:match("^%s*([%d%.]+)%%")) or 0
       vim.api.nvim_buf_set_extmark(
         buf,
@@ -413,27 +740,57 @@ end
 --- Show a profile in a new window. Returns the buffer.
 ---@param profile XynoProfile
 function M.show(profile, title)
-  M.auto_open(profile, 0.05, 6)
+  M.auto_open(profile, 0.05, 12)
   local state = { show_hot = true }
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].buftype = "nofile"
-  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].bufhidden = "hide" -- the flame view takes its place for a while
   vim.bo[buf].swapfile = false
   vim.bo[buf].filetype = "xyno-profile"
   vim.api.nvim_buf_set_name(buf, "xyno-profile://" .. (title or "profile") .. "#" .. buf)
-  vim.cmd("botright vsplit")
-  local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
+  -- one view per tab: a new recording takes the old view's place
+  local win
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    local ft = vim.bo[vim.api.nvim_win_get_buf(w)].filetype
+    if ft == "xyno-profile" or ft == "xyno-flame" then
+      win = w
+      break
+    end
+  end
+  if win then
+    local old = vim.api.nvim_win_get_buf(win)
+    vim.api.nvim_set_current_win(win)
+    vim.api.nvim_win_set_buf(win, buf)
+    pcall(vim.api.nvim_buf_delete, old, { force = true })
+    vim.wo[win][0].winbar = ""
+  else
+    vim.cmd("botright vsplit")
+    win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(win, buf)
+  end
   vim.api.nvim_win_set_width(win, math.min(math.max(80, math.floor(vim.o.columns * 0.45)), vim.o.columns - 20))
-  vim.wo[win].wrap = false
-  vim.wo[win].number = false
-  vim.wo[win].signcolumn = "no"
-  vim.wo[win].cursorline = true
+  vim.wo[win][0].wrap = false
+  vim.wo[win][0].number = false
+  vim.wo[win][0].relativenumber = false
+  vim.wo[win][0].signcolumn = "no"
+  vim.wo[win][0].statuscolumn = ""
+  vim.wo[win][0].cursorline = true
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = vim.api.nvim_create_augroup("xyno_profile_view_" .. win, { clear = true }),
+    pattern = tostring(win),
+    once = true,
+    callback = function()
+      vim.schedule(function()
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      end)
+    end,
+  })
   local meta
+  local view = { profile = profile, state = state }
   local function redraw(keep)
     local cur = keep and vim.api.nvim_win_get_cursor(win)
     local lines
-    lines, meta = M.render(profile, { title = title, show_hot = state.show_hot })
+    lines, meta = M.render(view.profile, { title = title, show_hot = state.show_hot, callers = state.callers })
     vim.bo[buf].modifiable = true
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
@@ -443,17 +800,14 @@ function M.show(profile, title)
     end
   end
   redraw()
+  view.redraw = redraw
+  view.meta = function()
+    return meta
+  end
   M._views = M._views or {}
-  M._views[buf] = {
-    profile = profile,
-    redraw = redraw,
-    state = state,
-    meta = function()
-      return meta
-    end,
-  }
+  M._views[buf] = view
   local function at()
-    return meta[vim.api.nvim_win_get_cursor(win)[1]] or {}
+    return meta[vim.api.nvim_win_get_cursor(0)[1]] or {}
   end
   local function map(lhs, fn, desc)
     vim.keymap.set("n", lhs, fn, { buffer = buf, nowait = true, desc = "xyno-rust profile: " .. desc })
@@ -463,16 +817,17 @@ function M.show(profile, title)
     if m.kind == "node" and next(m.node.children) then
       m.node.open = not m.node.open
       redraw(true)
-    elseif m.name then
-      M.jump(m.name)
+    elseif m.name or m.path then
+      M.jump(m.name, m)
     end
   end
   map("<CR>", toggle, "fold / jump")
   map("<Tab>", toggle, "fold / jump")
+  map("<2-LeftMouse>", toggle, "fold / jump")
   map("o", function()
     local m = at()
-    if m.name then
-      M.jump(m.name)
+    if m.name or m.path then
+      M.jump(m.name, m)
     end
   end, "jump to source")
   map("E", function()
@@ -482,7 +837,7 @@ function M.show(profile, title)
         all(c)
       end
     end
-    all(profile.tree)
+    all(view.profile.tree)
     redraw(true)
   end, "expand all")
   map("C", function()
@@ -492,13 +847,50 @@ function M.show(profile, title)
         none(c)
       end
     end
-    none(profile.tree)
+    none(view.profile.tree)
     redraw(true)
   end, "collapse all")
   map("t", function()
     state.show_hot = not state.show_hot
     redraw()
   end, "toggle the hot list")
+  map("i", function()
+    local m = at()
+    if m.name and not (state.callers and state.callers.name == m.name) then
+      state.callers = M.callers(view.profile, m.name)
+    else
+      state.callers = nil
+    end
+    redraw(true)
+    if state.callers then
+      for i, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+        if l:find("^Callers of ") then
+          pcall(vim.api.nvim_win_set_cursor, win, { i, 0 })
+          vim.cmd("normal! zt")
+          break
+        end
+      end
+    end
+  end, "callers of the function")
+  map("I", function()
+    local p = view.profile
+    view.profile = M.build(p.stacks, p.samples, p.kind, { root = p.root, unit_ns = p.unit_ns, fold = not p.fold })
+    M.auto_open(view.profile, 0.05, 12)
+    state.callers = nil
+    redraw()
+    vim.notify(
+      "xyno-rust: inlined std / library frames " .. (view.profile.fold and "folded into their callers" or "shown")
+    )
+  end, "fold / show inlined library frames")
+  map("H", function()
+    require("xyno_rust.profile_heat").toggle(view.profile)
+  end, "per-line heat in the source")
+  map("f", function()
+    require("xyno_rust.profile_flame").open(view.profile, win, buf, title)
+  end, "flame view")
+  map("R", function()
+    require("xyno_rust.profile_record").again()
+  end, "record again")
   map("q", function()
     vim.cmd("close")
   end, "close")
@@ -507,10 +899,35 @@ end
 
 -- ------------------------------------------------------------------ loading
 
+--- The workspace relative source paths of a profile are resolved against.
+function M.root_of(path)
+  local ok, root = pcall(function()
+    local rc = require("xyno_rust.rust_context")
+    return rc.root(path, { nowait = true }) or rc.root(vim.uv.cwd(), { nowait = true })
+  end)
+  return ok and root or vim.uv.cwd()
+end
+
+--- The arguments that turn a perf.data into the text this module reads, source lines included.
+function M.script_args(path)
+  return {
+    "perf",
+    "script",
+    "-i",
+    path,
+    "--inline",
+    "--full-source-path",
+    "-F",
+    "comm,tid,time,period,event,ip,sym,dso,srcline",
+  }
+end
+
 --- Read a profile file and show it. `perf.data` goes through `perf script` (trust-gated).
 ---@param path string
 ---@param cb? fun(profile: XynoProfile?, err: string?)  called instead of showing (specs)
-function M.open_file(path, cb)
+---@param opts? { root?: string }
+function M.open_file(path, cb, opts)
+  opts = opts or {}
   path = vim.fs.normalize(path)
   local st = vim.uv.fs_stat(path)
   if not st or st.type ~= "file" then
@@ -534,7 +951,8 @@ function M.open_file(path, cb)
     local parser = M.parse_start(text, kind)
     local function slice()
       if parser:step(M.BUDGET_NS) then
-        local profile = M.build(parser.stacks, parser.samples, kind)
+        local profile = M.finish(parser, { root = opts.root or M.root_of(path) })
+        profile.mtime = st.mtime.sec -- to tell when a source file is newer than what was measured
         if profile.tree.total == 0 then
           local msg = title .. " holds no samples"
           if cb then
@@ -546,6 +964,7 @@ function M.open_file(path, cb)
           return cb(profile)
         end
         M.show(profile, title)
+        require("xyno_rust.profile_heat").show(profile)
       else
         vim.defer_fn(slice, 1)
       end
@@ -567,7 +986,7 @@ function M.open_file(path, cb)
       if not go then
         return
       end
-      vim.system({ "perf", "script", "-i", path }, { text = true, timeout = 120000 }, function(r)
+      vim.system(M.script_args(path), { text = true, timeout = 120000 }, function(r)
         vim.schedule(function()
           if r.code ~= 0 then
             local msg = "perf script failed: " .. vim.trim((r.stderr or ""):sub(1, 300))
@@ -625,8 +1044,22 @@ function M.find(root)
   return out
 end
 
+M.SUBCOMMANDS = { "record", "test", "heat", "clear", "stop" }
+
 function M.command(args)
   local a = vim.trim(args or "")
+  local word, rest = a:match("^(%S+)%s*(.*)$")
+  if word == "record" then
+    return require("xyno_rust.profile_record").command(rest)
+  elseif word == "test" and rest == "" then
+    return require("xyno_rust.profile_record").test()
+  elseif word == "stop" and rest == "" then
+    return require("xyno_rust.profile_record").stop()
+  elseif word == "heat" and rest == "" then
+    return require("xyno_rust.profile_heat").toggle()
+  elseif word == "clear" and rest == "" then
+    return require("xyno_rust.profile_heat").clear()
+  end
   if a ~= "" then
     return M.open_file(vim.fn.expand(a))
   end
@@ -638,7 +1071,7 @@ function M.command(args)
       return vim.notify(
         "xyno-rust: no profile found under "
           .. root
-          .. ' (perf.data, perf.script, *.folded, *.collapsed; make one with a run configuration whose profiler is "perf", or :RustProfile <file>)',
+          .. " (perf.data, perf.script, *.perf, *.folded, *.collapsed; make one with :RustProfile record, or open a file with :RustProfile <file>)",
         vim.log.levels.INFO
       )
     end
@@ -648,11 +1081,7 @@ function M.command(args)
     vim.ui.select(found, {
       prompt = "Profile",
       format_item = function(f)
-        return ("%s  (%s, %d KB)"):format(
-          vim.fn.fnamemodify(f.path, ":~:."),
-          os.date("%Y-%m-%d %H:%M", f.mtime),
-          f.size / 1024
-        )
+        return ("%s  (%s, %d KB)"):format(rel(f.path), os.date("%Y-%m-%d %H:%M", f.mtime), f.size / 1024)
       end,
     }, function(f)
       if f then
@@ -662,13 +1091,28 @@ function M.command(args)
   end)
 end
 
+--- Completion of :RustProfile: the subcommands, then files.
+function M.complete(lead)
+  local out = vim.tbl_filter(function(c)
+    return c:sub(1, #lead) == lead
+  end, M.SUBCOMMANDS)
+  vim.list_extend(out, vim.fn.getcompletion(lead, "file"))
+  return out
+end
+
 function M.setup(opts)
   if opts and opts.commands == false then
     return
   end
   vim.api.nvim_create_user_command("RustProfile", function(a)
     M.command(a.args)
-  end, { nargs = "?", complete = "file", desc = "In-editor profile view (perf script / collapsed stacks / perf.data)" })
+  end, {
+    nargs = "?",
+    complete = function(lead)
+      return M.complete(lead)
+    end,
+    desc = "Profile: record, hot functions, call tree, flame view, per-line heat",
+  })
 end
 
 return M

@@ -502,6 +502,9 @@ function M.build(cfg, ctx_flags, meta)
     if cfg.cmd ~= "run" or not cfg.bin then
       return nil, "profilers need a configuration that runs a binary (command run, a --bin target)"
     end
+    if cfg.profiler == "perf" and vim.fn.has("win32") == 1 then
+      return nil, "perf is a Linux tool: use the samply profiler on Windows"
+    end
     if cfg.profiler == "samply" or cfg.profiler == "perf" then
       local pkg
       for _, p in ipairs(meta and meta.packages or {}) do
@@ -531,19 +534,38 @@ function M.build(cfg, ctx_flags, meta)
       vim.list_extend(build, features)
       vim.list_extend(build, cargo_extra)
       if vim.fn.has("win32") == 1 then
-        return nil, cfg.profiler .. " from a run configuration needs a POSIX shell; use :RustTargets on Windows"
+        -- no POSIX shell: the same two steps through xyno_rust.build_then, still no shell and no quoting
+        local after = vim.list_extend({ "samply", "record", exe }, prog)
+        local argv = require("xyno_rust.build_then").argv(build, after)
+        return { argv = argv, env = cfg.env, tool = "samply", label = label }
+      end
+      local build_env = {}
+      if cfg.profiler == "perf" then
+        -- call chains come from frame pointers (profile_record.lua says why)
+        local rust_args, env = require("xyno_rust.profile_record").rustflags(meta.workspace_root or vim.uv.cwd())
+        vim.list_extend(build, rust_args)
+        build_env = env
       end
       local bs = table.concat(vim.tbl_map(vim.fn.shellescape, build), " ")
       if cfg.profiler == "perf" then
         -- record, then convert to text next to it: `:RustProfile` shows target/xyno-profile/perf.script
         local dir = meta.target_directory .. "/xyno-profile"
         local d = vim.fn.shellescape(dir)
+        local script = require("xyno_rust.profiler").script_args(dir .. "/perf.data")
+        local fields = table.concat(vim.tbl_map(vim.fn.shellescape, vim.list_slice(script, 5)), " ")
         local line = bs
-          .. (' && mkdir -p %s && perf record -F 999 --call-graph dwarf,16384 -o %s/perf.data -- "$@"'):format(d, d)
-          .. (" && perf script -i %s/perf.data > %s/perf.script && echo 'profile ready: :RustProfile'"):format(d, d)
+          .. (' && mkdir -p %s && perf record -F 999 --call-graph=fp -e task-clock:u --user-callchains -N -o %s/perf.data -- "$@"'):format(
+            d,
+            d
+          )
+          .. (" && perf script -i %s/perf.data > %s/perf.script %s && echo 'profile ready: :RustProfile'"):format(
+            d,
+            d,
+            fields
+          )
         local argv = { "sh", "-c", line, "perf", exe }
         vim.list_extend(argv, prog)
-        return { argv = argv, env = cfg.env, tool = "perf", label = label }
+        return { argv = argv, env = vim.tbl_extend("force", build_env, cfg.env or {}), tool = "perf", label = label }
       end
       local argv = { "sh", "-c", bs .. ' && exec samply record "$@"', "samply", exe }
       vim.list_extend(argv, prog)
@@ -597,7 +619,8 @@ function M.defaults(meta)
 end
 
 --- Run the terminal: the same one-at-a-time bottom terminal as :RustTargets.
-local function open(argv, env, root)
+local open
+function open(argv, env, root)
   local Snacks = require("xyno_rust.deps").snacks()
   if not Snacks then
     return
@@ -608,6 +631,17 @@ local function open(argv, env, root)
   end
   M._last_term =
     Snacks.terminal.open(argv, { cwd = root, env = env, auto_close = false, win = { position = "bottom" } })
+  require("xyno_rust.run_term").attach(M._last_term, {
+    cwd = root,
+    label = table.concat(argv, " "),
+    rerun = function()
+      require("xyno_rust.trust").require(root, table.concat(argv, " "), function(ok)
+        if ok then
+          open(argv, env, root)
+        end
+      end)
+    end,
+  })
   return M._last_term
 end
 -- specs replace this to see what would run

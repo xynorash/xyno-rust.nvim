@@ -24,6 +24,9 @@ end
 --- the names the fakes use), vim.cmd (records and swallows `lsp restart` and
 --- RustAnalyzer), vim.lsp.enable, vim.notify and rustaceanvim.lsp.start.
 local stub
+-- Neovim 0.13 enables pull diagnostics for every client when vim.lsp.diagnostic is first loaded: load it
+-- before get_clients returns fakes, which lack the client's private fields.
+require("vim.lsp.diagnostic")
 local function install_stubs()
   local s = {
     fakes = {},
@@ -880,6 +883,27 @@ describe("rust_restart: FocusGained refresh", function()
     H.eq(0, has_cmd(s, "lsp restart bacon_ls"), "remembered, no further restart")
   end)
 
+  it("git_head: a symlinked .git directory is followed (Neovim 0.13 vim.fs.find)", function()
+    H.need_posix("symlinks")
+    local d = repo()
+    local real = H.tmpdir() .. "/real.git"
+    assert(vim.uv.fs_rename(d .. "/.git", real))
+    assert(vim.uv.fs_symlink(real, d .. "/.git"))
+    local c = fake_client(s, { name = "bacon_ls", root = d })
+    attach(c)
+    focus()
+    H.wait_for(function()
+      return has_cmd(s, "silent! checktime") > 0
+    end, 3000)
+    settle()
+    H.eq(0, has_cmd(s, "lsp restart bacon_ls"), "no change, no restart")
+    H.git(d, "commit", "-q", "--allow-empty", "-m", "two")
+    focus()
+    H.wait_for(function()
+      return has_cmd(s, "lsp restart bacon_ls") > 0
+    end, 3000, "restart after a commit behind the symlink")
+  end)
+
   it("git_head: follows `ref:` to the ref file, detached HEAD is the sha", function()
     local d = repo()
     local c = fake_client(s, { name = "bacon_ls", root = d })
@@ -1222,6 +1246,22 @@ describe("lsp_status (fake clients)", function()
     s.fakes = {}
     vim.b[b].xyno_rust_stopped = { bacon_ls = true, ["rust-analyzer"] = true }
     H.eq("RA stopped | clippy stopped", status.component())
+  end)
+
+  it("component(): a progress percentage is escaped, so it is a valid 'statusline'", function()
+    local b = scratch_buf()
+    vim.api.nvim_set_current_buf(b)
+    local ra = ra_client(b, function() end)
+    attach(ra, b)
+    progress(ra, "t1", { kind = "begin", title = "Indexing", percentage = 19 })
+    H.eq("RA Indexing 19%", status.rust_analyzer(b), "the plain text")
+    local text = status.component()
+    H.eq("RA Indexing 19%%", text)
+    -- unescaped, Neovim rejected the line: E539, "19% " is not a statusline item
+    local old = vim.o.statusline
+    vim.o.statusline = text .. " | x"
+    H.eq("RA Indexing 19% | x", vim.api.nvim_eval_statusline(vim.o.statusline, {}).str)
+    vim.o.statusline = old
   end)
 
   it("is event driven: no timers or polling, nothing scheduled at idle", function()

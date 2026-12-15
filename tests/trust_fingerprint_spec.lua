@@ -2,7 +2,6 @@
 -- members outside the root, proc-macro crates, files beyond the first MiB) and `cargo metadata --no-deps
 -- --offline` as the async source of that list. The same cases run against the vendored copy in xynovim
 -- (tests/trust-fingerprint_spec.lua there).
--- xyno-os: linux,macos (canary scripts are shell scripts)
 -- xyno-timeout: 120
 local H = require("xyno_rust_test.helpers")
 local trust = require("xyno_rust.trust")
@@ -34,7 +33,7 @@ end
 
 --- A workspace root `<base>/ws` next to `<base>/dep`, so "outside the root" is a sibling directory.
 local function layout()
-  local base = H.tmpdir()
+  local base = trust.normalize(H.tmpdir()) -- the spelling fingerprint names have (Windows drive letter)
   local ws, dep = base .. "/ws", base .. "/dep"
   write(ws .. "/Cargo.toml", manifest("ws"))
   write(ws .. "/src/main.rs", "fn main() {}\n")
@@ -249,12 +248,8 @@ describe("trust fingerprint: cargo metadata, async", function()
   it("metadata is a manifest read: a build.rustc / rustc-wrapper canary in .cargo/config.toml does not run", function()
     local base, ws = layout()
     local canary = base .. "/CANARY"
-    write(base .. "/evil.sh", ('#!/bin/sh\ntouch %s\nexec rustc "$@"\n'):format(canary))
-    vim.uv.fs_chmod(base .. "/evil.sh", 493)
-    write(
-      ws .. "/.cargo/config.toml",
-      ('[build]\nrustc = "%s/evil.sh"\nrustc-wrapper = "%s/evil.sh"\n'):format(base, base)
-    )
+    local evil = H.canary_script(base, canary)
+    write(ws .. "/.cargo/config.toml", ('[build]\nrustc = "%s"\nrustc-wrapper = "%s"\n'):format(evil, evil))
     write(ws .. "/build.rs", ('fn main() { std::fs::write(%q, "x").unwrap(); }\n'):format(canary))
     prime_wait(ws)
     vim.wait(300)

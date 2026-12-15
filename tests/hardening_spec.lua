@@ -75,7 +75,8 @@ describe("state-file flag validation", function()
     function()
       local root = H.tmpdir()
       vim.fn.writefile({ "[package]", 'name = "x"' }, root .. "/Cargo.toml")
-      write_state({ [root] = { all = false, features = evil_features } })
+      -- the key the plugin itself writes (one spelling per root: forward slashes on Windows)
+      write_state({ [rc.canon(root)] = { all = false, features = evil_features } })
       local n = H.capture_notify()
       local ctx = rc.get(root)
       H.eq({ "ok_feature", "dep:serde", "pkg/feat", "pkg?/feat", "with-dash.and+plus" }, ctx.features)
@@ -153,24 +154,36 @@ describe("profiling items honour the stored --target", function()
     end
   end
 
+  --- The samply item records `bin` after the build: the sh line on POSIX, the runner's arguments on Windows.
+  local function records(it_, bin)
+    if H.is_win then
+      H.eq({ "samply", "record", bin .. (bin:find("%.exe$") and "" or ".exe") }, vim.list_slice(it_.cmd, #it_.cmd - 2))
+    else
+      H.has(it_.cmd[3], " && samply record " .. vim.fn.shellescape(bin))
+    end
+  end
+
   it("without a target the binary is target/profiling/<bin>", function()
-    H.need_posix("sh -c line")
-    local it = samply_for(nil)
-    H.has(it.cmd[3], vim.fn.shellescape("/w/target/profiling/tool"))
+    records(samply_for(nil), "/w/target/profiling/tool")
   end)
 
   it("with --target T cargo builds into target/T/profiling and samply records that binary", function()
-    H.need_posix("sh -c line")
     local it = samply_for({ all = true, target = "x86_64-unknown-linux-gnu" })
-    H.has(it.cmd[3], "'--target' 'x86_64-unknown-linux-gnu'")
-    H.has(it.cmd[3], " && samply record " .. vim.fn.shellescape("/w/target/x86_64-unknown-linux-gnu/profiling/tool"))
-    H.no_match(it.cmd[3], vim.fn.shellescape("/w/target/profiling/tool"), true)
+    if H.is_win then
+      local n = assert(vim.iter(ipairs(it.cmd)):find(function(_, v)
+        return v == "--target"
+      end))
+      H.eq("x86_64-unknown-linux-gnu", it.cmd[n + 1])
+    else
+      H.has(it.cmd[3], "'--target' 'x86_64-unknown-linux-gnu'")
+      H.no_match(it.cmd[3], vim.fn.shellescape("/w/target/profiling/tool"), true)
+    end
+    records(it, "/w/target/x86_64-unknown-linux-gnu/profiling/tool")
   end)
 
   it("a windows target gets the .exe suffix, a wasm target gets no samply item (it cannot run there)", function()
-    H.need_posix("sh -c line")
     local win = samply_for({ all = true, target = "x86_64-pc-windows-msvc" })
-    H.has(win.cmd[3], "/x86_64-pc-windows-msvc/profiling/tool.exe")
+    records(win, "/w/target/x86_64-pc-windows-msvc/profiling/tool.exe")
     H.is_nil(samply_for({ all = true, target = "wasm32-unknown-unknown" }))
   end)
 end)

@@ -418,6 +418,35 @@ function H.spawn(cmd, opts)
   return obj
 end
 
+--- A program usable as cargo's `rustc` / `rustc-wrapper` that appends a line to `log` each time it runs
+--- and then behaves like the compiler: a shell script, a batch file on Windows. Returns its path.
+function H.canary_script(dir, log)
+  if H.is_win then
+    local path = dir .. "/canary.cmd"
+    local f = assert(io.open(path, "wb"))
+    f:write(table.concat({
+      "@echo off",
+      ('echo ran>> "%s"'):format((log:gsub("/", "\\"))),
+      'set "A=%~1"',
+      'if "%A:~0,1%"=="-" goto asrustc',
+      "%*",
+      "exit /b %errorlevel%",
+      ":asrustc",
+      "rustc %*",
+      "exit /b %errorlevel%",
+      "",
+    }, "\r\n"))
+    f:close()
+    return path
+  end
+  local path = dir .. "/canary.sh"
+  local f = assert(io.open(path, "wb"))
+  f:write(('#!/bin/sh\necho "$0 $*" >> "%s"\ncase "$1" in -*) exec rustc "$@" ;; *) exec "$@" ;; esac\n'):format(log))
+  f:close()
+  vim.uv.fs_chmod(path, 493)
+  return path
+end
+
 --- Stop LSP clients, close buffers, kill jobs, delete temp dirs.
 function H.cleanup()
   for _, fn in ipairs(H._restore) do

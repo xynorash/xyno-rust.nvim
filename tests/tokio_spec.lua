@@ -99,10 +99,11 @@ describe(":TokioConsole", function()
     })
     local bin = d .. "/bin"
     vim.fn.mkdir(bin, "p")
-    vim.fn.writefile({ "#!/bin/sh" }, bin .. "/tokio-console")
-    vim.fn.setfperm(bin .. "/tokio-console", "rwxr-xr-x")
+    local exe = bin .. (H.is_win and "/tokio-console.cmd" or "/tokio-console")
+    vim.fn.writefile({ H.is_win and "@echo off" or "#!/bin/sh" }, exe)
+    vim.fn.setfperm(exe, "rwxr-xr-x")
     local path = vim.env.PATH
-    vim.env.PATH = bin .. ":" .. path
+    vim.env.PATH = bin .. (H.is_win and ";" or ":") .. path
     vim.cmd("cd " .. vim.fn.fnameescape(d))
     vim.cmd("edit " .. vim.fn.fnameescape(d .. "/src/main.rs"))
     vim.cmd("TokioConsole http://127.0.0.1:6670")
@@ -111,6 +112,31 @@ describe(":TokioConsole", function()
     end, 30000, "terminal")
     vim.env.PATH = path
     H.eq({ "tokio-console", "http://127.0.0.1:6670" }, terms[#terms].cmd)
+  end)
+end)
+
+describe("a host with a task view inside the debugger (:AsyncTasks)", function()
+  local function with_view(fn)
+    vim.api.nvim_create_user_command("AsyncTasks", function() end, {})
+    local ok, err = pcall(fn)
+    vim.api.nvim_del_user_command("AsyncTasks")
+    H.ok(ok, err)
+  end
+
+  it("is named by the report and by the hint instead of saying a debugger can not show tasks", function()
+    with_view(function()
+      local T = require("xyno_rust.tokio")
+      local text = T.report(T.checks({ attrs = {} }), {})
+      H.ok(text:find(":AsyncTasks", 1, true), text)
+      H.ok(not text:find("can not show tasks", 1, true), text)
+    end)
+  end)
+
+  it("without that command the report says what a debugger shows", function()
+    local T = require("xyno_rust.tokio")
+    local text = T.report(T.checks({ attrs = {} }), {})
+    H.ok(text:find("can not show tasks", 1, true), text)
+    H.ok(not text:find(":AsyncTasks", 1, true), text)
   end)
 end)
 

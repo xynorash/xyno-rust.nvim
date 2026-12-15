@@ -336,6 +336,23 @@ describe("grouped usages (:RustUsages)", function()
     H.eq("code", N.usage_group("/src/a.rs", "let y = Y::new();"))
   end)
 
+  it("the title fits the picker: at 93 columns its start (what was asked for) is never cut", function()
+    local long = "12 usage(s) in 4 file(s): code 8, imports 2, docs 2; hidden: tests 5, imports 3"
+    for _, cols in ipairs({ 200, 120, 93, 80, 60 }) do
+      for _, loading in ipairs({ false, true }) do
+        local title = N.title("Connection", long, loading, cols)
+        local width = cols >= 120 and math.floor(cols * 0.8) or math.min(cols, math.max(80, math.floor(cols / 2)))
+        H.ok(vim.fn.strdisplaywidth(title) <= math.max(width - 12, 24), cols .. ": " .. title)
+        H.eq("Usages of Connection", title:sub(1, 20), cols .. ": " .. title)
+      end
+    end
+    -- room enough: nothing is shortened
+    H.eq("Usages of x: 1 usage(s) in 1 file(s): code 1", N.title("x", "1 usage(s) in 1 file(s): code 1", false, 93))
+    H.match(N.title("x", "1 usage(s) in 1 file(s): code 1", true, 200), "(still loading: may be incomplete)", true)
+    -- a long name: it goes before the counts do
+    H.match(N.title(("w"):rep(40), long, false, 93), "^Usages of w+\u{2026}: ")
+  end)
+
   it("group_usages orders by group, file, line and summarises", function()
     local function loc(path, line)
       return {
@@ -364,5 +381,301 @@ describe("grouped usages (:RustUsages)", function()
       end, items)
     )
     H.eq("5 usage(s) in 3 file(s): code 2, import 1, tests 1, docs 1", summary)
+  end)
+end)
+
+-- "Find usages" must not drop or mislabel references: `use` lines (also the multi-line form), inline
+-- `#[cfg(test)]` modules and `#[test]` functions, test-only files declared from their parent; and whatever is
+-- switched off is still counted and said.
+describe("grouped usages: what is a test, what is an import", function()
+  local N = require("xyno_rust.rust_nav")
+
+  local function write(dir, rel, lines)
+    local p = dir .. "/" .. rel
+    vim.fn.mkdir(vim.fs.dirname(p), "p")
+    vim.fn.writefile(lines, p)
+    return p
+  end
+
+  local LIB = {
+    "pub mod a;", -- 0
+    "#[cfg(test)]", -- 1
+    "mod helpers;", -- 2
+    "use crate::a::{", -- 3
+    "    used,", -- 4
+    "};", -- 5
+    "pub fn run() {", -- 6
+    "    used();", -- 7
+    "}", -- 8
+    "#[cfg(test)]", -- 9
+    "mod tests {", -- 10
+    "    use super::used;", -- 11
+    "    #[test]", -- 12
+    "    fn t() {", -- 13
+    "        used();", -- 14
+    "    }", -- 15
+    "}", -- 16
+    "#[tokio::test]", -- 17
+    "async fn lone() {", -- 18
+    "    crate::a::used();", -- 19
+    "}", -- 20
+    "#[cfg(not(test))]", -- 21
+    "fn only_prod() {", -- 22
+    "    crate::a::used();", -- 23
+    "}", -- 24
+    '#[cfg(any(test, feature = "x"))]', -- 25
+    "fn also_prod() {", -- 26
+    "    crate::a::used();", -- 27
+    "}", -- 28
+  }
+
+  local function groups(dir, locs, opts)
+    local items, summary = N.group_usages(locs, function(uri)
+      return vim.fn.readfile(vim.uri_to_fname(uri))
+    end, function(p)
+      return (vim.fs.normalize(p):sub(#vim.fs.normalize(dir) + 2))
+    end, opts)
+    local out = {}
+    for _, i in ipairs(items) do
+      out[i.path .. ":" .. (i.lnum - 1)] = i.group
+    end
+    return out, summary, items
+  end
+
+  local function loc(path, line, col)
+    return {
+      uri = vim.uri_from_fname(path),
+      range = { start = { line = line, character = col }, ["end"] = { line = line, character = col + 4 } },
+    }
+  end
+
+  local function crate()
+    local dir = vim.fs.normalize(vim.uv.fs_realpath(H.tmpdir()))
+    local lib = write(dir, "src/lib.rs", LIB)
+    local helpers = write(dir, "src/helpers.rs", { "pub fn h() {", "    crate::a::used();", "}" })
+    local inner = write(dir, "src/a.rs", { "pub fn used() {}", "pub fn me() { used() }" })
+    return dir, lib, helpers, inner
+  end
+
+  it("classifies by the syntax tree: multi-line use, cfg(test) modules, test attributes, test-only files", function()
+    H.need_parser("rust")
+    local dir, lib, helpers, inner = crate()
+    local got, summary = groups(dir, {
+      loc(lib, 4, 4),
+      loc(lib, 7, 4),
+      loc(lib, 11, 15),
+      loc(lib, 14, 8),
+      loc(lib, 19, 14),
+      loc(lib, 23, 14),
+      loc(lib, 27, 14),
+      loc(helpers, 1, 14),
+      loc(inner, 1, 14),
+    })
+    H.eq({
+      ["src/lib.rs:4"] = "import",
+      ["src/lib.rs:7"] = "code",
+      ["src/lib.rs:11"] = "tests",
+      ["src/lib.rs:14"] = "tests",
+      ["src/lib.rs:19"] = "tests",
+      ["src/lib.rs:23"] = "code",
+      ["src/lib.rs:27"] = "code",
+      ["src/helpers.rs:1"] = "tests",
+      ["src/a.rs:1"] = "code",
+    }, got)
+    H.eq("9 usage(s) in 3 file(s): code 4, import 1, tests 4", summary)
+  end)
+
+  it("a hidden group is not listed, is still counted, and the summary says so", function()
+    H.need_parser("rust")
+    local dir, lib = crate()
+    local locs = { loc(lib, 4, 4), loc(lib, 7, 4), loc(lib, 14, 8) }
+    local got, summary = groups(dir, locs, { hide = { tests = true } })
+    H.eq({ ["src/lib.rs:4"] = "import", ["src/lib.rs:7"] = "code" }, got)
+    H.eq("3 usage(s) in 1 file(s): code 1, import 1; hidden: tests 1", summary)
+    got, summary = groups(dir, locs, { hide = { tests = true, import = true } })
+    H.eq({ ["src/lib.rs:7"] = "code" }, got)
+    H.eq("3 usage(s) in 1 file(s): code 1; hidden: import 1, tests 1", summary)
+  end)
+
+  it("all_usages: toggle_group hides and shows, one visible usage jumps, everything hidden is shown anyway", function()
+    H.need_parser("rust")
+    local dir, lib = crate()
+    local buf = H.open(lib)
+    vim.api.nvim_win_set_cursor(0, { 8, 4 })
+    stub(vim.lsp, "get_clients", function()
+      return { { offset_encoding = "utf-16" } }
+    end)
+    local answer
+    stub(N, "request_references", function(_, _, cb)
+      cb(answer)
+    end)
+    local function ask(opts)
+      local got
+      opts.pick = function(items, popts, summary)
+        got = { items = items, popts = popts, summary = summary }
+      end
+      N.all_usages(opts)
+      H.wait_for(function()
+        return got
+      end, 3000, "picker")
+      return got
+    end
+    answer = { loc(lib, 7, 4), loc(lib, 14, 8) }
+    H.eq(2, #ask({}).items)
+    H.eq(true, N.toggle_group("tests"), "now hidden")
+    local got = ask({})
+    H.eq(1, #got.items)
+    H.match(got.popts.title, "hidden: tests 1", true)
+    H.ok(got.popts.actions.xyno_toggle_tests, "the picker can switch the group back on")
+    -- everything hidden: listed anyway, never an empty view
+    answer = { loc(lib, 14, 8) }
+    got = ask({})
+    H.eq(1, #got.items)
+    H.eq("tests", got.items[1].group)
+    H.eq(false, N.toggle_group("tests"), "shown again")
+    -- jump_single: a single usage and nothing hidden goes there directly
+    answer = { loc(lib, 14, 8) }
+    vim.api.nvim_win_set_cursor(0, { 8, 4 })
+    N.all_usages({
+      jump_single = true,
+      pick = function()
+        error("must jump, not pick")
+      end,
+    })
+    H.wait_for(function()
+      return vim.api.nvim_win_get_cursor(0)[1] == 15
+    end, 3000, "jumped to the only usage")
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+end)
+
+describe("grouped usages from gr: the declaration row and the single-usage jump", function()
+  local N = require("xyno_rust.rust_nav")
+
+  local function at(path, line, col)
+    return {
+      uri = vim.uri_from_fname(path),
+      range = { start = { line = line, character = col }, ["end"] = { line = line, character = col + 4 } },
+    }
+  end
+
+  local function open()
+    local dir = vim.fs.normalize(vim.uv.fs_realpath(H.tmpdir()))
+    local file = dir .. "/m.rs"
+    vim.fn.writefile({ "pub fn used() {}", "pub fn a() {", "    used();", "}" }, file)
+    local buf = H.open(file)
+    stub(vim.lsp, "get_clients", function()
+      return { { offset_encoding = "utf-16" } }
+    end)
+    return buf, file
+  end
+
+  local function ask(opts)
+    local got
+    opts.pick = function(items, popts, summary)
+      got = { items = items, popts = popts, summary = summary }
+    end
+    N.all_usages(opts)
+    H.wait_for(function()
+      return got
+    end, 3000, "picker")
+    return got
+  end
+
+  it("opts.declaration lists it first and does not count it as a usage", function()
+    local buf, file = open()
+    stub(N, "request_references", function(_, _, cb)
+      cb({ at(file, 2, 4) })
+    end)
+    stub(N, "request_declaration", function(_, _, cb)
+      cb({ at(file, 0, 7) })
+    end)
+    local got = ask({ declaration = true })
+    H.eq(
+      { "decl:1", "code:3" },
+      vim.tbl_map(function(i)
+        return i.group .. ":" .. i.lnum
+      end, got.items)
+    )
+    H.match(got.summary, "1 usage(s) in 1 file(s): code 1", true)
+    -- without it (:RustUsages) only usages are listed
+    H.eq(1, #ask({}).items)
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+
+  it("jump_single does not jump onto the usage the cursor is already on: the view says it is the only one", function()
+    local buf, file = open()
+    stub(N, "request_references", function(_, _, cb)
+      cb({ at(file, 2, 4) })
+    end)
+    vim.api.nvim_win_set_cursor(0, { 3, 5 })
+    H.eq(1, #ask({ jump_single = true }).items)
+    H.eq(3, vim.api.nvim_win_get_cursor(0)[1])
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end)
+end)
+
+describe("grouped usages while rust-analyzer is still loading", function()
+  local N = require("xyno_rust.rust_nav")
+
+  it("the title says the list may be incomplete, and not once the server is ready", function()
+    local dir = vim.fs.normalize(vim.uv.fs_realpath(H.tmpdir()))
+    vim.fn.writefile({ "fn used() {}" }, dir .. "/m.rs")
+    local buf = H.open(dir .. "/m.rs")
+    stub(vim.lsp, "get_clients", function()
+      return { { offset_encoding = "utf-16" } }
+    end)
+    stub(N, "request_references", function(_, _, cb)
+      cb({
+        {
+          uri = vim.uri_from_fname(dir .. "/m.rs"),
+          range = { start = { line = 0, character = 3 }, ["end"] = { line = 0, character = 7 } },
+        },
+      })
+    end)
+    local status = require("xyno_rust.lsp_status")
+    local loading = true
+    stub(status, "ra_loading", function()
+      return loading
+    end)
+    local function title()
+      local got
+      N.all_usages({
+        pick = function(_, popts)
+          got = popts.title
+        end,
+      })
+      H.wait_for(function()
+        return got
+      end, 3000, "picker")
+      return got
+    end
+    local wide = vim.o.columns
+    vim.o.columns = 200
+    H.match(title(), "still loading: may be incomplete", true)
+    vim.o.columns = wide
+    H.match(title(), "loading", true) -- shortened in a narrow editor, never dropped
+    -- the side-by-side layout is forced only in a wide editor
+    local columns = vim.o.columns
+    local function layout()
+      local got
+      N.all_usages({
+        pick = function(_, popts)
+          got = { layout = popts.layout }
+        end,
+      })
+      H.wait_for(function()
+        return got
+      end, 3000, "picker")
+      return got.layout
+    end
+    vim.o.columns = 93
+    H.is_nil(layout())
+    vim.o.columns = 160
+    H.eq("default", layout().preset)
+    vim.o.columns = columns
+    loading = false
+    H.not_ok(title():find("loading", 1, true))
+    vim.api.nvim_buf_delete(buf, { force = true })
   end)
 end)
